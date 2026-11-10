@@ -1,0 +1,372 @@
+package cn.local.deskbridge;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.net.Uri;
+import android.net.wifi.WifiManager;
+import android.os.Bundle;
+import android.provider.OpenableColumns;
+import android.text.InputType;
+import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Toast;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.*;
+import java.util.concurrent.*;
+
+public class MainActivity extends Activity {
+    private static final long MAX_FILE = 512L*1024*1024;
+    private final ExecutorService imports = Executors.newSingleThreadExecutor();
+    private final Map<String, JSONObject> candidates = new ConcurrentHashMap<>();
+    private volatile boolean alive = true, visible;
+    private volatile String status = "", error = "", endpoint = "", peer = "电脑";
+    private volatile String server = "", token = "", wifi = "";
+    private String device, saveId;
+    private History history;
+    private SharedPreferences prefs;
+    private WebView web;
+    private WifiManager.MulticastLock multicast;
+    private long lastDiscovery, lastErrorLog;
+
+    @Override public void onCreate(Bundle state) {
+        super.onCreate(state);
+        prefs = getSharedPreferences("connection", MODE_PRIVATE);
+        device = prefs.getString("device", UUID.randomUUID().toString());
+        prefs.edit().putString("device", device).apply();
+        server = prefs.getString("server", ""); token = prefs.getString("token", ""); wifi = prefs.getString("wifi", "");
+        peer = prefs.getString("peer", "电脑"); history = new History(this);
+        web = new WebView(this);
+        web.getSettings().setJavaScriptEnabled(true);
+        web.getSettings().setAllowFileAccess(false);
+        web.getSettings().setAllowContentAccess(false);
+        web.getSettings().setDomStorageEnabled(false);
+        web.addJavascriptInterface(new Bridge(), "Native");
+        web.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) { return true; }
+            @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+                Uri uri = req.getUrl();
+                if ("https".equals(uri.getScheme()) && "local.deskbridge".equals(uri.getHost()) && uri.getPath().startsWith("/thumb/")) {
+                    try {
+                        JSONObject row = history.find(uri.getLastPathSegment());
+                        if (row != null && !row.optString("path").isEmpty() && row.optString("mime").startsWith("image/")) {
+                            BitmapFactory.Options options = new BitmapFactory.Options(); options.inJustDecodeBounds = true;
+                            BitmapFactory.decodeFile(row.getString("path"), options);
+                            options.inSampleSize = 1;
+                            while (Math.max(options.outWidth, options.outHeight)/options.inSampleSize > 720) options.inSampleSize *= 2;
+                            options.inJustDecodeBounds = false;
+                            Bitmap bitmap = BitmapFactory.decodeFile(row.getString("path"), options);
+                            if (bitmap != null) {
+                                ByteArrayOutputStream out = new ByteArrayOutputStream(); bitmap.compress(Bitmap.CompressFormat.PNG, 100, out); bitmap.recycle();
+                                return new WebResourceResponse("image/png", null, new ByteArrayInputStream(out.toByteArray()));
+                            }
+                        }
+                    } catch (Exception ignored) { }
+                }
+                if ("file".equals(uri.getScheme()) && uri.toString().equals("file:///android_asset/index.html")) return null;
+                return new WebResourceResponse("text/plain", "UTF-8", new ByteArrayInputStream(new byte[0]));
+            }
+        });
+        android.widget.FrameLayout container = new android.widget.FrameLayout(this);
+        container.addView(web);
+        container.setOnApplyWindowInsetsListener((v, insets) -> { v.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(), insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom()); return insets; });
+        setContentView(container);
+        web.loadUrl("file:///android_asset/index.html");
+        WifiManager manager = (WifiManager)getApplicationContext().getSystemService(WIFI_SERVICE);
+        if (manager != null) { multicast = manager.createMulticastLock("deskbridge-discovery"); multicast.setReferenceCounted(false); }
+        new Thread(this::networkLoop, "transfer-loop").start();
+        handleIntent(getIntent());
+    }
+    @Override protected void onResume() { super.onResume(); visible = true; if (multicast != null && !multicast.isHeld()) multicast.acquire(); }
+    @Override protected void onPause() { super.onPause(); visible = false; if (multicast != null && multicast.isHeld()) multicast.release(); }
+    @Override protected void onDestroy() { alive = false; imports.shutdown(); web.destroy(); super.onDestroy(); }
+    @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); handleIntent(intent); }
+
+    private void handleIntent(Intent intent) {
+        if (!Intent.ACTION_SEND.equals(intent.getAction()) && !Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) return;
+        ArrayList<Uri> uris = new ArrayList<>();
+        if (Intent.ACTION_SEND_MULTIPLE.equals(intent.getAction())) {
+            ArrayList<Uri> list = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+            if (list != null) uris.addAll(list);
+        } else {
+            Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM); if (uri != null) uris.add(uri);
+        }
+        if (uris.isEmpty() && intent.getClipData() != null) {
+            ClipData clips = intent.getClipData();
+            for (int i=0; i<clips.getItemCount(); i++) if (clips.getItemAt(i).getUri() != null) uris.add(clips.getItemAt(i).getUri());
+        }
+        CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        if (text != null && text.length() > 0) {
+            String value = text.toString();
+            new AlertDialog.Builder(this).setTitle("发送文字").setMessage(value).setPositiveButton("发送", (d,w)->queueText(value)).setNegativeButton("取消", null).show();
+        }
+        if (!uris.isEmpty()) new AlertDialog.Builder(this).setTitle("发送 " + uris.size() + " 个文件")
+                .setPositiveButton("发送", (d,w)->importUris(uris)).setNegativeButton("取消", null).show();
+        intent.setAction(Intent.ACTION_MAIN);
+    }
+
+    class Bridge {
+        @JavascriptInterface public String state() {
+            try {
+                JSONArray list = new JSONArray();
+                for (JSONObject value : candidates.values()) list.put(value);
+                return new JSONObject().put("peer", peer).put("status", status).put("error", error)
+                    .put("paired", !token.isEmpty()).put("candidates", list).put("messages", history.rows(server, false)).toString();
+            } catch (Exception ex) { return "{}"; }
+        }
+        @JavascriptInterface public void sendText(String text) { queueText(text); }
+        @JavascriptInterface public void pick(boolean image) { runOnUiThread(()-> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(image ? "image/*" : "*/*")
+                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+            startActivityForResult(intent, 10);
+        }); }
+        @JavascriptInterface public void connect() { runOnUiThread(()->connectionDialog()); }
+        @JavascriptInterface public void save(String id) { runOnUiThread(()->saveDialog(id)); }
+        @JavascriptInterface public void copy(String text) {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+            cm.setPrimaryClip(ClipData.newPlainText("", text));
+        }
+    }
+
+    private void queueText(String text) {
+        if (text.trim().isEmpty()) return;
+        if (text.getBytes(StandardCharsets.UTF_8).length > 65536) { fail("文字不能超过 64 KB"); return; }
+        history.queue(server, "text", text, "", "", 0, "", ""); error = "";
+    }
+    private void importUris(List<Uri> uris) {
+        // 立即复制分享授权中的流，之后无需依赖原相册临时 URI 的有效期。
+        final String target = server;
+        imports.submit(()-> {
+            for (Uri uri : uris) {
+                File file = null;
+                try {
+                    if (!"content".equals(uri.getScheme())) throw new IOException("仅支持系统文件选择器或相册分享的文件");
+                    String name = "文件"; long size = -1;
+                    try (Cursor c = getContentResolver().query(uri, null, null, null, null)) {
+                        if (c != null && c.moveToFirst()) {
+                            int n=c.getColumnIndex(OpenableColumns.DISPLAY_NAME), s=c.getColumnIndex(OpenableColumns.SIZE);
+                            if (n>=0) name=c.getString(n); if (s>=0 && !c.isNull(s)) size=c.getLong(s);
+                        }
+                    }
+                    if (size > MAX_FILE) throw new IOException("单个文件不能超过 512 MB");
+                    File folder = new File(getFilesDir(), "files"); folder.mkdirs();
+                    file = new File(folder, UUID.randomUUID().toString());
+                    MessageDigest sha = MessageDigest.getInstance("SHA-256"); long total=0;
+                    try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(file)) {
+                        if (in == null) throw new IOException("无法读取文件");
+                        byte[] buffer = new byte[65536]; int n;
+                        while ((n=in.read(buffer))!=-1) { total+=n; if(total>MAX_FILE) throw new IOException("单个文件不能超过 512 MB"); out.write(buffer,0,n); sha.update(buffer,0,n); }
+                    }
+                    String mime=getContentResolver().getType(uri);
+                    history.queue(target, "file", "", name, mime==null?"application/octet-stream":mime, total, file.getAbsolutePath(), hex(sha.digest()));
+                    error="";
+                } catch (Exception ex) { if(file!=null)file.delete(); fail("文件读取失败："+ex.getMessage()); }
+            }
+        });
+    }
+    private void saveDialog(String id) {
+        try {
+            JSONObject row = history.find(id);
+            if (row == null || row.optString("path").isEmpty()) return;
+            saveId=id;
+            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(row.optString("mime", "application/octet-stream")).putExtra(Intent.EXTRA_TITLE, row.getString("name")), 11);
+        } catch (Exception ex) { fail("无法保存："+ex.getMessage()); }
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request,result,data);
+        if(result!=RESULT_OK || data==null) return;
+        if(request==10) {
+            List<Uri> list = new ArrayList<>();
+            if(data.getClipData()!=null) for(int i=0;i<data.getClipData().getItemCount();i++) list.add(data.getClipData().getItemAt(i).getUri());
+            else if(data.getData()!=null) list.add(data.getData());
+            importUris(list);
+        } else if(request==11 && data.getData()!=null) {
+            final String id=saveId; final Uri target=data.getData();
+            imports.submit(()-> {
+                try {
+                    JSONObject row=history.find(id);
+                    try(InputStream in=new FileInputStream(row.getString("path")); OutputStream out=getContentResolver().openOutputStream(target)) {
+                        byte[] buffer=new byte[65536]; int n; while((n=in.read(buffer))!=-1)out.write(buffer,0,n);
+                    }
+                    runOnUiThread(()->Toast.makeText(this,"已保存",Toast.LENGTH_SHORT).show());
+                } catch(Exception ex){fail("保存失败："+ex.getMessage());}
+            });
+        }
+    }
+    private void connectionDialog() {
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(48,12,48,0);
+        EditText address=new EditText(this); address.setSingleLine(); address.setHint("电脑地址（留空自动发现）"); address.setText(wifi);
+        EditText code=new EditText(this); code.setSingleLine(); code.setHint("电脑上的六位配对码"); code.setInputType(InputType.TYPE_CLASS_NUMBER);
+        box.addView(address); box.addView(code);
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("连接电脑").setView(box).setPositiveButton("连接",null).setNegativeButton("取消",null).create();
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String value=code.getText().toString().trim();
+            if(!value.matches("[0-9]{6}")){code.setError("请输入六位配对码");return;}
+            String host=address.getText().toString().trim();
+            if(!host.isEmpty()&&!host.matches("[A-Za-z0-9.\\-]+(:[0-9]{1,5})?")){address.setError("请输入电脑的 IPv4 地址或主机名，可带端口");return;}
+            dialog.dismiss(); imports.submit(()->pair(host,value));
+        })); dialog.show();
+    }
+    private String normalize(String host){return "http://"+host+(host.contains(":")?"":":18765");}
+    private synchronized void pair(String host,String code) {
+        try {
+            discover();
+            LinkedHashSet<String> urls=new LinkedHashSet<>(); urls.add("http://127.0.0.1:18765");
+            if(!host.isEmpty())urls.add(normalize(host));
+            for(JSONObject row:candidates.values())urls.add(row.getString("url"));
+            Exception last=new IOException("未发现电脑，请打开电脑端或输入电脑地址");
+            for(String url:urls) {
+                try {
+                    JSONObject body=new JSONObject().put("device",device).put("name",android.os.Build.MODEL).put("code",code);
+                    JSONObject response=json(url,"/pair",body,"");
+                    String next=response.getString("server");
+                    server=next;token=response.getString("token");peer=response.getString("name");
+                    if(!host.isEmpty())wifi=host;
+                    else if(!url.contains("127.0.0.1"))wifi=new URL(url).getAuthority();
+                    prefs.edit().putString("server",server).putString("token",token).putString("peer",peer).putString("wifi",wifi).apply();
+                    history.assign(server);error="";return;
+                } catch(Exception ex){last=ex;}
+            }
+            throw last;
+        } catch(Exception ex){fail("连接失败："+ex.getMessage());}
+    }
+    private void discover() {
+        try(DatagramSocket sock=new DatagramSocket()) {
+            sock.setBroadcast(true);sock.setSoTimeout(160);
+            Set<String> targets=new HashSet<>(); targets.add("255.255.255.255");
+            Enumeration<NetworkInterface> interfaces=NetworkInterface.getNetworkInterfaces();
+            while(interfaces.hasMoreElements())for(InterfaceAddress a:interfaces.nextElement().getInterfaceAddresses())if(a.getBroadcast()!=null)targets.add(a.getBroadcast().getHostAddress());
+            byte[] bytes="DESKBRIDGE_DISCOVER_V1".getBytes(StandardCharsets.UTF_8);
+            for(String target:targets)try{sock.send(new DatagramPacket(bytes,bytes.length,InetAddress.getByName(target),18766));}catch(Exception ignored){}
+            long until=System.currentTimeMillis()+550;
+            while(System.currentTimeMillis()<until){
+                try{
+                    DatagramPacket packet=new DatagramPacket(new byte[2048],2048);sock.receive(packet);
+                    JSONObject row=new JSONObject(new String(packet.getData(),0,packet.getLength(),StandardCharsets.UTF_8));
+                    if(row.getInt("port")!=18765)continue;
+                    row.put("url","http://"+packet.getAddress().getHostAddress()+":18765"); candidates.put(row.getString("server"),row);
+                }catch(SocketTimeoutException ignored){}
+            }
+        }catch(Exception ignored){}
+    }
+    private void networkLoop() {
+        while(alive) {
+            try {
+                if(!visible){Thread.sleep(500);continue;}
+                if(System.currentTimeMillis()-lastDiscovery>10000){discover();lastDiscovery=System.currentTimeMillis();}
+                synchronized(MainActivity.this) {
+                if(token.isEmpty()){status="";Thread.sleep(1000);continue;}
+                String active=selectEndpoint();
+                if(active.isEmpty()){endpoint="";status="";Thread.sleep(1500);continue;}
+                endpoint=active;status=active.contains("127.0.0.1")?"ADB":"Wi-Fi";
+                // 先同步回执，再重试队列；跨连接切换仍使用原消息 UUID。
+                sync(active);
+                history.assign(server);
+                JSONArray pending=history.rows(server,true);
+                for(int i=0;i<pending.length();i++) {
+                    JSONObject row=pending.getJSONObject(i), response;
+                    if(row.getString("kind").equals("text"))response=json(active,"/text",new JSONObject().put("id",row.getString("id")).put("text",row.getString("text")),token);
+                    else response=upload(active,row);
+                    history.accept(server,response,null);
+                }
+                sync(active);if(error.startsWith("传输未完成"))error="";
+                }
+                Thread.sleep(1500);
+            }catch(Exception ex){status="";fail("传输未完成，将自动重试："+ex.getMessage());try{Thread.sleep(2500);}catch(InterruptedException ignored){}}
+        }
+    }
+    private String selectEndpoint(){
+        LinkedHashSet<String> urls=new LinkedHashSet<>();urls.add("http://127.0.0.1:18765");
+        if(!wifi.isEmpty())urls.add(normalize(wifi));
+        JSONObject row=candidates.get(server);if(row!=null)urls.add(row.optString("url"));
+        for(String url:urls)try{
+            JSONObject info=json(url,"/info",null,"");
+            if(server.equals(info.getString("server"))){
+                if(!url.contains("127.0.0.1")){wifi=new URL(url).getAuthority();prefs.edit().putString("wifi",wifi).apply();}
+                // ADB 首次配对也学习同一电脑的 LAN 地址，拔线后无需重新配对。
+                JSONObject lan=candidates.get(server);if(lan!=null){wifi=new URL(lan.getString("url")).getAuthority();prefs.edit().putString("wifi",wifi).apply();}
+                return url;
+            }
+        }catch(Exception ignored){}return "";
+    }
+    private void sync(String active)throws Exception {
+        long after=prefs.getLong("cursor_"+server,0);
+        JSONObject response=json(active,"/messages?after="+after,null,token);
+        JSONArray rows=response.getJSONArray("messages");
+        for(int i=0;i<rows.length();i++) {
+            JSONObject row=rows.getJSONObject(i);String path=null;
+            if(row.getString("kind").equals("file")&&row.getString("direction").equals("out")) {
+                JSONObject old=history.find(row.getString("id"));
+                if(old!=null&&new File(old.optString("path")).isFile())path=old.getString("path");
+                else path=download(active,row);
+            }
+            history.accept(server,row,path);after=row.getLong("seq");
+            prefs.edit().putLong("cursor_"+server,after).apply();
+        }
+    }
+    private HttpURLConnection connection(String url,String path,String auth)throws Exception {
+        HttpURLConnection c=(HttpURLConnection)new URL(url+path).openConnection();
+        c.setConnectTimeout(900);c.setReadTimeout(30000);c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("X-Transport", url.contains("127.0.0.1") ? "ADB" : "Wi-Fi");
+        if(!auth.isEmpty())c.setRequestProperty("Authorization","Bearer "+auth);return c;
+    }
+    private JSONObject readJSON(HttpURLConnection c)throws Exception {
+        int code=c.getResponseCode();
+        InputStream stream=code>=400?c.getErrorStream():c.getInputStream();
+        if(stream==null)throw new IOException("电脑返回 "+code);
+        ByteArrayOutputStream out=new ByteArrayOutputStream();
+        try(InputStream in=stream){byte[] buffer=new byte[8192];int n;while((n=in.read(buffer))!=-1){if(out.size()+n>2*1024*1024)throw new IOException("响应过大");out.write(buffer,0,n);}}
+        JSONObject response=new JSONObject(out.toString("UTF-8"));
+        if(code!=200)throw new IOException(response.optString("error","电脑返回 "+code));return response;
+    }
+    private JSONObject json(String url,String path,JSONObject body,String auth)throws Exception {
+        HttpURLConnection c=connection(url,path,auth);
+        try{
+            if(body!=null){byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(bytes.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(bytes);}}
+            return readJSON(c);
+        }finally{c.disconnect();}
+    }
+    private JSONObject upload(String url,JSONObject row)throws Exception {
+        File file=new File(row.getString("path"));if(!file.isFile())throw new IOException("待发送文件不存在");
+        HttpURLConnection c=connection(url,"/file",token);
+        try{
+            c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(file.length());
+            c.setRequestProperty("Content-Type","application/octet-stream");c.setRequestProperty("X-Message-Id",row.getString("id"));
+            c.setRequestProperty("X-Filename",android.util.Base64.encodeToString(row.getString("name").getBytes(StandardCharsets.UTF_8),android.util.Base64.NO_WRAP));
+            c.setRequestProperty("X-Mime",row.getString("mime"));c.setRequestProperty("X-SHA256",row.getString("sha256"));
+            try(InputStream in=new FileInputStream(file);OutputStream out=c.getOutputStream()){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);}
+            return readJSON(c);
+        }finally{c.disconnect();}
+    }
+    private String download(String url,JSONObject row)throws Exception {
+        File folder=new File(getFilesDir(),"files");folder.mkdirs();
+        File file=new File(folder,row.getString("id")),temp=new File(folder,row.getString("id")+".part");
+        HttpURLConnection c=connection(url,"/file/"+row.getString("id"),token);
+        try{
+            if(c.getResponseCode()!=200)throw new IOException("文件下载失败");
+            if(row.getLong("size")>MAX_FILE)throw new IOException("文件超过 512 MB");
+            MessageDigest sha=MessageDigest.getInstance("SHA-256");long total=0;
+            try(InputStream in=c.getInputStream();OutputStream out=new FileOutputStream(temp)){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>MAX_FILE)throw new IOException("文件超过 512 MB");out.write(buffer,0,n);sha.update(buffer,0,n);}}
+            if(total!=row.getLong("size")||!hex(sha.digest()).equals(row.getString("sha256")))throw new IOException("文件校验失败");
+            if(!temp.renameTo(file))throw new IOException("无法保存接收文件");return file.getAbsolutePath();
+        }finally{c.disconnect();temp.delete();}
+    }
+    private static String hex(byte[] bytes){StringBuilder out=new StringBuilder();for(byte b:bytes)out.append(String.format(Locale.US,"%02x",b&255));return out.toString();}
+    private void fail(String message){if(!message.equals(error)||System.currentTimeMillis()-lastErrorLog>60000){android.util.Log.w("DeskBridge",message);lastErrorLog=System.currentTimeMillis();}error=message;}
+}
