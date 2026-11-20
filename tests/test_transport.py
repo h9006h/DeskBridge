@@ -3,13 +3,14 @@ import hashlib
 import http.client
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'desktop'))
-from transport import Service, safe_name
+from transport import Service, Store, safe_name
 
 
 class TransferTest(unittest.TestCase):
@@ -55,6 +56,31 @@ class TransferTest(unittest.TestCase):
             self.request('POST','/pair', {'device':self.device,'code':'wrong'}, token=False)
         self.assertEqual(self.request('POST','/pair', {'device':self.device,'code':'wrong'}, token=False)[0],400)
 
+    def test_device_alias_survives_pairing_and_restart(self):
+        store = self.service.store
+        other = str(uuid.uuid4())
+        self.pair(other)
+        message = store.send_text(self.device, '原来的聊天记录')
+        store.set_device_alias(self.device, '  工作手机 📱  ')
+        status, reply = self.request('POST', '/pair', {
+            'device': self.device, 'code': store.code, 'name': '手机上报的新名称'
+        }, token=False)
+        self.assertEqual(status, 200)
+        self.assertEqual(reply['token'], self.token)
+
+        again = Store(self.temp.name)
+        try:
+            names = {row['id']: row['name'] for row in again.devices()}
+            self.assertEqual(names, {self.device: '工作手机 📱', other: '测试手机'})
+            self.assertEqual(again.message(message['id'], self.device)['text'], '原来的聊天记录')
+            with self.assertRaises(ValueError):
+                again.set_device_alias(self.device, '字' * 81)
+            again.set_device_alias(self.device, ' ')
+            names = {row['id']: row['name'] for row in again.devices()}
+            self.assertEqual(names[self.device], '手机上报的新名称')
+        finally:
+            again.db.close()
+
     def test_text_retry_and_device_isolation(self):
         mid = str(uuid.uuid4())
         body = {'id':mid,'text':'中文、换行\nhello <script> 和 emoji 📷'}
@@ -68,6 +94,45 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(result[1]['messages'],[])
         self.assertEqual(self.request('POST','/text',body,headers={'Authorization':'Bearer '+other_token},token=False)[0],401)
         self.assertEqual(self.request('GET','/messages?after='+str(first[1]['seq']))[1]['messages'],[])
+
+    def test_rich_text_survives_retry_and_sync(self):
+        text = '第一行\n\n查看详情'
+        html = '<p><b>第一行</b></p><p><br></p><p><a href="https://example.com">查看详情</a></p>'
+        body = {'id': str(uuid.uuid4()), 'text': text, 'html': html}
+        status, receipt = self.request('POST', '/text', body)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request('POST', '/text', body), (status, receipt))
+        self.service.store.send_text(self.device, text, html)
+        plain = self.service.store.send_text(self.device, '旧版正文')
+        rows = self.request('GET', '/messages')[1]['messages']
+        self.assertEqual([(row['text'], row['html']) for row in rows[:2]], [(text, html)] * 2)
+        self.assertEqual(rows[2]['id'], plain['id'])
+        self.assertNotIn('html', rows[2])
+        self.assertEqual(self.request('POST', '/text', dict(body, html='x' * 65537))[0], 400)
+
+    def test_legacy_history_migrates_without_losing_plain_text(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'history.sqlite3'
+            old = sqlite3.connect(path)
+            with old:
+                old.execute('CREATE TABLE devices(id TEXT PRIMARY KEY, name TEXT NOT NULL, '
+                            "token TEXT UNIQUE NOT NULL, seen REAL DEFAULT 0, route TEXT DEFAULT '')")
+                old.execute('INSERT INTO devices(id,name,token) VALUES (?,?,?)',
+                            (self.device, '旧版配对手机', 'test-token'))
+                old.execute('CREATE TABLE messages(seq INTEGER PRIMARY KEY, device TEXT, text TEXT)')
+                old.execute('INSERT INTO messages VALUES (1, ?, ?)', (self.device, '旧消息\nhttps://example.com'))
+            old.close()
+            migrated = Store(root)
+            try:
+                row, = migrated.messages(self.device)
+                self.assertEqual(row['text'], '旧消息\nhttps://example.com')
+                self.assertEqual(row['html'], '')
+                self.assertEqual(migrated.devices()[0]['name'], '旧版配对手机')
+                self.assertEqual(migrated.authenticate('test-token', 'ADB'), self.device)
+                migrated.set_device_alias(self.device, '迁移后的名称')
+                self.assertEqual(migrated.devices()[0]['name'], '迁移后的名称')
+            finally:
+                migrated.db.close()
 
     def upload(self, data, mid=None, filename='照片.png', sha=None):
         return self.request('POST','/file',data,{'X-Message-Id':mid or str(uuid.uuid4()),
@@ -107,7 +172,6 @@ class TransferTest(unittest.TestCase):
         rows = self.request('GET','/messages')[1]['messages']
         self.assertEqual([r['direction'] for r in rows],['out','out'])
         self.assertEqual(self.request('GET','/file/'+row['id'])[1],b'\x00\xff\n'*30000)
-        from transport import Store
         again = Store(self.temp.name)
         self.assertEqual(again.id,self.service.store.id)
         self.assertEqual(again.devices()[0]['id'],self.device)

@@ -3,6 +3,7 @@ package cn.local.deskbridge;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -13,6 +14,8 @@ import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.text.InputType;
+import android.text.Html;
+import android.text.Spanned;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -32,12 +35,14 @@ import java.util.concurrent.*;
 
 public class MainActivity extends Activity {
     private static final long MAX_FILE = 512L*1024*1024;
+    private static final int MAX_TEXT = 64*1024;
     private final ExecutorService imports = Executors.newSingleThreadExecutor();
     private final Map<String, JSONObject> candidates = new ConcurrentHashMap<>();
     private volatile boolean alive = true, visible;
     private volatile String status = "", error = "", endpoint = "", peer = "电脑";
     private volatile String server = "", token = "", wifi = "";
     private String device, saveId;
+    private boolean peerRichText;
     private History history;
     private SharedPreferences prefs;
     private WebView web;
@@ -113,7 +118,9 @@ public class MainActivity extends Activity {
         CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
         if (text != null && text.length() > 0) {
             String value = text.toString();
-            new AlertDialog.Builder(this).setTitle("发送文字").setMessage(value).setPositiveButton("发送", (d,w)->queueText(value)).setNegativeButton("取消", null).show();
+            String html = richText(text, intent.getStringExtra(Intent.EXTRA_HTML_TEXT));
+            new AlertDialog.Builder(this).setTitle("发送文字").setMessage(value)
+                .setPositiveButton("发送", (d,w)->queueText(value, html)).setNegativeButton("取消", null).show();
         }
         if (!uris.isEmpty()) new AlertDialog.Builder(this).setTitle("发送 " + uris.size() + " 个文件")
                 .setPositiveButton("发送", (d,w)->importUris(uris)).setNegativeButton("取消", null).show();
@@ -129,7 +136,7 @@ public class MainActivity extends Activity {
                     .put("paired", !token.isEmpty()).put("candidates", list).put("messages", history.rows(server, false)).toString();
             } catch (Exception ex) { return "{}"; }
         }
-        @JavascriptInterface public void sendText(String text) { queueText(text); }
+        @JavascriptInterface public boolean sendText(String text, String html) { return queueText(text, html); }
         @JavascriptInterface public void pick(boolean image) { runOnUiThread(()-> {
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(image ? "image/*" : "*/*")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
@@ -137,16 +144,38 @@ public class MainActivity extends Activity {
         }); }
         @JavascriptInterface public void connect() { runOnUiThread(()->connectionDialog()); }
         @JavascriptInterface public void save(String id) { runOnUiThread(()->saveDialog(id)); }
-        @JavascriptInterface public void copy(String text) {
-            android.content.ClipboardManager cm = (android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
-            cm.setPrimaryClip(ClipData.newPlainText("", text));
+        @JavascriptInterface public String paste() {
+            ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+            ClipData clip = clipboard.getPrimaryClip();
+            if (clip == null || clip.getItemCount() == 0) return "{}";
+            ClipData.Item item = clip.getItemAt(0);
+            CharSequence text = item.getText();
+            try {
+                return new JSONObject().put("text", text == null ? "" : text.toString())
+                    .put("html", richText(text, item.getHtmlText())).toString();
+            } catch (org.json.JSONException ex) { return "{}"; }
+        }
+        @JavascriptInterface public void copy(String text, String html) {
+            runOnUiThread(()-> {
+                ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
+                clipboard.setPrimaryClip(html.isEmpty() ? ClipData.newPlainText("", text)
+                                                        : ClipData.newHtmlText("", text, html));
+            });
         }
     }
 
-    private void queueText(String text) {
-        if (text.trim().isEmpty()) return;
-        if (text.getBytes(StandardCharsets.UTF_8).length > 65536) { fail("文字不能超过 64 KB"); return; }
-        history.queue(server, "text", text, "", "", 0, "", ""); error = "";
+    private static String richText(CharSequence text, String html) {
+        if (html != null && !html.isEmpty()) return html;
+        if (text instanceof Spanned) return Html.toHtml((Spanned)text, Html.TO_HTML_PARAGRAPH_LINES_INDIVIDUAL);
+        return "";
+    }
+
+    private boolean queueText(String text, String html) {
+        if (text.trim().isEmpty()) return false;
+        if (text.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("文字不能超过 64 KB"); return false; }
+        if (html.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("富文本格式不能超过 64 KB"); return false; }
+        history.queue(server, "text", text, "", "", 0, "", "", html); error = "";
+        return true;
     }
     private void importUris(List<Uri> uris) {
         // 立即复制分享授权中的流，之后无需依赖原相册临时 URI 的有效期。
@@ -281,8 +310,11 @@ public class MainActivity extends Activity {
                 JSONArray pending=history.rows(server,true);
                 for(int i=0;i<pending.length();i++) {
                     JSONObject row=pending.getJSONObject(i), response;
-                    if(row.getString("kind").equals("text"))response=json(active,"/text",new JSONObject().put("id",row.getString("id")).put("text",row.getString("text")),token);
-                    else response=upload(active,row);
+                    if(row.getString("kind").equals("text")) {
+                        JSONObject body = new JSONObject().put("id", row.getString("id")).put("text", row.getString("text"));
+                        if (peerRichText && !row.optString("html").isEmpty()) body.put("html", row.getString("html"));
+                        response = json(active, "/text", body, token);
+                    } else response=upload(active,row);
                     history.accept(server,response,null);
                 }
                 sync(active);if(error.startsWith("传输未完成"))error="";
@@ -298,6 +330,7 @@ public class MainActivity extends Activity {
         for(String url:urls)try{
             JSONObject info=json(url,"/info",null,"");
             if(server.equals(info.getString("server"))){
+                peerRichText = info.optBoolean("richText");
                 if(!url.contains("127.0.0.1")){wifi=new URL(url).getAuthority();prefs.edit().putString("wifi",wifi).apply();}
                 // ADB 首次配对也学习同一电脑的 LAN 地址，拔线后无需重新配对。
                 JSONObject lan=candidates.get(server);if(lan!=null){wifi=new URL(lan.getString("url")).getAuthority();prefs.edit().putString("wifi",wifi).apply();}

@@ -10,15 +10,20 @@ import org.json.JSONObject;
 import java.util.UUID;
 
 class History extends SQLiteOpenHelper {
-    History(Context context) { super(context, "history.db", null, 1); }
+    History(Context context) { super(context, "history.db", null, 2); }
     public void onCreate(SQLiteDatabase db) {
-        db.execSQL("CREATE TABLE messages(id TEXT PRIMARY KEY, server TEXT NOT NULL, seq INTEGER DEFAULT 0, direction TEXT, kind TEXT, text TEXT DEFAULT '', name TEXT DEFAULT '', mime TEXT DEFAULT '', size INTEGER DEFAULT 0, path TEXT DEFAULT '', sha256 TEXT DEFAULT '', time REAL, status TEXT)");
+        db.execSQL("CREATE TABLE messages(id TEXT PRIMARY KEY, server TEXT NOT NULL, seq INTEGER DEFAULT 0, direction TEXT, kind TEXT, text TEXT DEFAULT '', html TEXT NOT NULL DEFAULT '', name TEXT DEFAULT '', mime TEXT DEFAULT '', size INTEGER DEFAULT 0, path TEXT DEFAULT '', sha256 TEXT DEFAULT '', time REAL, status TEXT)");
     }
-    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) { }
+    public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        if (oldVersion < 2) db.execSQL("ALTER TABLE messages ADD COLUMN html TEXT NOT NULL DEFAULT ''");
+    }
     synchronized void queue(String server, String kind, String text, String name, String mime, long size, String path, String sha) {
+        queue(server, kind, text, name, mime, size, path, sha, "");
+    }
+    synchronized void queue(String server, String kind, String text, String name, String mime, long size, String path, String sha, String html) {
         ContentValues v = new ContentValues();
         v.put("id", UUID.randomUUID().toString()); v.put("server", server); v.put("direction", "out"); v.put("kind", kind);
-        v.put("text", text); v.put("name", name); v.put("mime", mime); v.put("size", size); v.put("path", path);
+        v.put("text", text); v.put("html", html); v.put("name", name); v.put("mime", mime); v.put("size", size); v.put("path", path);
         v.put("sha256", sha); v.put("time", System.currentTimeMillis()/1000.0); v.put("status", "pending");
         getWritableDatabase().insertOrThrow("messages", null, v);
     }
@@ -45,9 +50,10 @@ class History extends SQLiteOpenHelper {
         return result;
     }
     synchronized JSONObject find(String id) throws Exception {
-        try (Cursor cursor = getReadableDatabase().rawQuery("SELECT path,name,mime FROM messages WHERE id=?", new String[]{id})) {
+        try (Cursor cursor = getReadableDatabase().rawQuery("SELECT path,name,mime,html FROM messages WHERE id=?", new String[]{id})) {
             if (!cursor.moveToFirst()) return null;
-            return new JSONObject().put("path", cursor.getString(0)).put("name", cursor.getString(1)).put("mime", cursor.getString(2));
+            return new JSONObject().put("path", cursor.getString(0)).put("name", cursor.getString(1))
+                .put("mime", cursor.getString(2)).put("html", cursor.getString(3));
         }
     }
     synchronized void accept(String server, JSONObject row, String path) throws Exception {
@@ -57,6 +63,7 @@ class History extends SQLiteOpenHelper {
         v.put("id", id); v.put("server", server); v.put("seq", row.getLong("seq"));
         v.put("direction", row.getString("direction").equals("in") ? "out" : "in");
         for (String key : new String[]{"kind","text","name","mime","sha256"}) v.put(key, row.optString(key));
+        v.put("html", row.optString("html", old != null ? old.optString("html") : ""));
         v.put("size", row.optLong("size")); v.put("time", row.getDouble("time")); v.put("status", "sent");
         v.put("path", path != null ? path : old != null ? old.optString("path") : "");
         getWritableDatabase().insertWithOnConflict("messages", null, v, SQLiteDatabase.CONFLICT_REPLACE);

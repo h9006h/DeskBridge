@@ -1,3 +1,4 @@
+from html import escape
 import logging
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -5,14 +6,16 @@ import sys
 import time
 import tempfile
 import subprocess
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QObject, QMimeData
-from PySide6.QtGui import QDesktopServices, QPixmap, QFont, QDrag
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal, QObject, QMimeData, QSize
+from PySide6.QtGui import QDesktopServices, QPixmap, QFont, QDrag, QTextCursor, QTextDocument, QTextDocumentFragment, QIcon
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QLabel, QPushButton, QListWidget, QListWidgetItem, QTextEdit, QScrollArea, QFileDialog,
-    QMessageBox, QDialog, QFrame, QSplitter, QMenu)
+    QMessageBox, QDialog, QFrame, QSplitter, QMenu, QInputDialog, QSizePolicy)
 from transport import Service, data_dir, addresses
+from rich_text import clean_html
 
 
 class Events(QObject):
@@ -22,11 +25,110 @@ class Events(QObject):
 class Composer(QTextEdit):
     send = Signal()
 
+    def __init__(self):
+        super().__init__()
+        self.pasted_message = None
+        self.document().contentsChanged.connect(self.clear_pasted_message)
+
+    def clear_pasted_message(self):
+        self.pasted_message = None
+
+    def insertFromMimeData(self, source):
+        if source.hasHtml():
+            fragment = clean_html(source.html())
+            if fragment:
+                empty = self.document().isEmpty()
+                self.insertHtml(fragment)
+                if empty:
+                    text = source.text()
+                    self.pasted_message = (text if text.strip() else self.toPlainText(), fragment)
+                return
+        if source.hasText():
+            self.insertPlainText(source.text())
+
+    def message(self):
+        if self.pasted_message:
+            return self.pasted_message
+        document = self.document()
+        text = self.toPlainText()
+        plain = QTextDocument(text)
+        plain.setDefaultFont(document.defaultFont())
+        html = document.toHtml()
+        return text, clean_html(html) if html != plain.toHtml() else ''
+
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter) and not event.modifiers() & Qt.ShiftModifier:
             self.send.emit()
         else:
             super().keyPressEvent(event)
+
+
+class TextMessage(QLabel):
+    def __init__(self, text, html):
+        super().__init__()
+        self.message_text = text
+        self.message_html = clean_html(html)
+        self.setTextFormat(Qt.RichText if self.message_html else Qt.PlainText)
+        self.setText(self.message_html or text)
+        self.setWordWrap(True)
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
+
+    def copy_message(self):
+        self.copy_to_clipboard(self.message_text, self.message_html)
+
+    def create_copy_button(self):
+        button = QPushButton('复制')
+        button.setObjectName('copyMessage')
+        button.setAccessibleName('复制整条消息')
+        timer = QTimer(button)
+        timer.setSingleShot(True)
+        timer.setInterval(1500)
+        timer.timeout.connect(lambda: button.setText('复制'))
+
+        def copy():
+            self.copy_message()
+            button.setText('已复制')
+            timer.start()
+
+        button.clicked.connect(copy)
+        return button
+
+    def copy_selection(self):
+        selected = self.selectedText()
+        html = ''
+        if self.message_html:
+            document = QTextDocument()
+            document.setHtml(self.message_html)
+            cursor = QTextCursor(document)
+            start = self.selectionStart()
+            # Qt 的光标位置按 UTF-16 单元计数，表情可能占两个单元。
+            end = start + len(selected.encode('utf-16-le')) // 2
+            cursor.setPosition(start)
+            cursor.setPosition(end, QTextCursor.KeepAnchor)
+            html = clean_html(QTextDocumentFragment(cursor).toHtml())
+        self.copy_to_clipboard(selected.replace('\u2029', '\n').replace('\u2028', '\n'), html)
+
+    @staticmethod
+    def copy_to_clipboard(text, html):
+        mime = QMimeData()
+        mime.setText(text)
+        if html:
+            mime.setHtml(html)
+        QApplication.clipboard().setMimeData(mime)
+
+    def contextMenuEvent(self, event):
+        window = self.window()
+        menu = QMenu(self)
+        menu.addAction('复制整条消息', self.copy_message)
+        if self.hasSelectedText():
+            menu.addAction('复制选中文字', self.copy_selection)
+        window.setProperty('textMenuActive', True)
+        try:
+            menu.exec(event.globalPos())
+        finally:
+            menu.deleteLater()
+            window.setProperty('textMenuActive', False)
+            event.accept()
 
 
 def reveal_file(path):
@@ -182,6 +284,8 @@ class Window(QMainWindow):
         self.events = Events()
         self.events.done.connect(self.finished)
         self.setWindowTitle('随传')
+        icon = QIcon(str(Path(__file__).with_name('icon.svg')))
+        self.setWindowIcon(icon)
         self.resize(1060, 760)
         self.setMinimumSize(750, 540)
         root = QWidget()
@@ -194,9 +298,9 @@ class Window(QMainWindow):
         rail.setFixedWidth(68)
         rl = QVBoxLayout(rail)
         rl.setContentsMargins(12, 24, 12, 24)
-        logo = QLabel('⇄')
+        logo = QLabel()
         logo.setObjectName('logo')
-        logo.setAlignment(Qt.AlignCenter)
+        logo.setPixmap(icon.pixmap(QSize(44, 44), logo.devicePixelRatioF()))
         rl.addWidget(logo)
         rl.addStretch()
         folder = QPushButton('▱')
@@ -219,6 +323,8 @@ class Window(QMainWindow):
         sl.addWidget(pair)
         self.devices = QListWidget()
         self.devices.currentRowChanged.connect(self.select_device)
+        self.devices.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.devices.customContextMenuRequested.connect(self.device_menu)
         sl.addWidget(self.devices)
         layout.addWidget(side)
         main = QWidget()
@@ -232,11 +338,16 @@ class Window(QMainWindow):
         self.title = QLabel('手机')
         self.title.setObjectName('chatTitle')
         self.title.setTextFormat(Qt.PlainText)
-        hl.addWidget(self.title)
-        hl.addStretch()
+        self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        hl.addWidget(self.title, 1)
         self.status = QLabel('')
         self.status.setObjectName('status')
         hl.addWidget(self.status)
+        self.rename = QPushButton('重命名')
+        self.rename.setObjectName('renameButton')
+        self.rename.setEnabled(False)
+        self.rename.clicked.connect(self.rename_current_device)
+        hl.addWidget(self.rename)
         ml.addWidget(header)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -304,9 +415,47 @@ class Window(QMainWindow):
         box.addWidget(close)
         dialog.exec()
 
+    def device_menu(self, position):
+        index = self.devices.indexAt(position).row()
+        if index < 0:
+            return
+        device = self.device_rows[index]
+        menu = QMenu(self.devices)
+        action = menu.addAction('重命名')
+        chosen = menu.exec(self.devices.viewport().mapToGlobal(position))
+        menu.deleteLater()
+        if chosen == action:
+            self.rename_device(*device)
+
+    def rename_current_device(self):
+        index = self.devices.currentRow()
+        if index >= 0:
+            self.rename_device(*self.device_rows[index])
+
+    def rename_device(self, device, name):
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle('重命名手机')
+        dialog.setLabelText('输入显示名称，留空恢复手机名称。')
+        dialog.setTextValue(name)
+        dialog.setOkButtonText('保存')
+        dialog.setCancelButtonText('取消')
+        accepted = dialog.exec() == QDialog.Accepted
+        alias = dialog.textValue()
+        dialog.deleteLater()
+        if not accepted:
+            return
+        try:
+            self.store.set_device_alias(device, alias)
+        except ValueError as error:
+            QMessageBox.warning(self, '无法重命名', str(error))
+        except sqlite3.Error:
+            QMessageBox.warning(self, '无法重命名', '名称暂时无法保存，请重试。')
+        else:
+            self.refresh()
+
     def refresh(self):
         # QDrag 在本地事件循环中等待外部窗口；期间不能删除正在拖动的气泡。
-        if self.property('fileDragActive'):
+        if self.property('fileDragActive') or self.property('textMenuActive'):
             return
         rows = self.store.devices()
         identity = [(r['id'], r['name']) for r in rows]
@@ -316,7 +465,8 @@ class Window(QMainWindow):
             self.devices.clear()
             for row in rows:
                 item = QListWidgetItem('▣   ' + row['name'])
-                item.setSizeHint(__import__('PySide6.QtCore', fromlist=['QSize']).QSize(200, 70))
+                item.setToolTip(f"<span>{escape(row['name'])}</span>")
+                item.setSizeHint(QSize(200, 70))
                 self.devices.addItem(item)
             index = next((i for i, r in enumerate(rows) if r['id'] == self.device), 0 if rows else -1)
             self.devices.setCurrentRow(index)
@@ -328,7 +478,7 @@ class Window(QMainWindow):
         self.status.setText('●' if row and time.time() - row['seen'] < 12 else '')
         self.status.setToolTip(row['route'] if row else '')
         if self.device:
-            messages = self.store.messages(self.device, 0, 100000)
+            messages = self.store.recent_messages(self.device)
             signature = (self.device, len(messages), messages[-1]['seq'] if messages else 0)
             if signature != self.last:
                 self.last = signature
@@ -336,13 +486,16 @@ class Window(QMainWindow):
 
     def select_device(self, index):
         if 0 <= index < len(self.device_rows):
-            self.device, name = self.device_rows[index]
-            self.title.setText(name)
-            self.last = None
+            device, name = self.device_rows[index]
         else:
-            self.device = None
-            self.title.setText('手机')
+            device, name = None, '手机'
+        if device != self.device:
+            self.last = None
+        self.device = device
+        self.title.setText(name)
+        self.title.setToolTip(f'<span>{escape(name)}</span>' if device else '')
         self.input.setEnabled(bool(self.device))
+        self.rename.setEnabled(bool(self.device))
 
     def render_messages(self, messages):
         bar = self.scroll.verticalScrollBar()
@@ -368,18 +521,16 @@ class Window(QMainWindow):
             bubble.setMaximumWidth(430)
             bl = QVBoxLayout(bubble)
             bl.setContentsMargins(14, 11, 14, 11)
+            copy_button = None
             if message['kind'] == 'text':
-                text = QLabel(message['text'])
-                text.setTextFormat(Qt.PlainText)
-                text.setWordWrap(True)
-                text.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                text = TextMessage(message['text'], message.get('html', ''))
                 bl.addWidget(text)
+                copy_button = text.create_copy_button()
             else:
                 path = message['path']
                 if message['mime'].startswith('image/') and Path(path).is_file():
                     # QImageReader 在解码前缩放，避免大照片直接耗尽桌面内存。
                     from PySide6.QtGui import QImageReader
-                    from PySide6.QtCore import QSize
                     reader = QImageReader(path)
                     size = reader.size()
                     if size.isValid():
@@ -395,20 +546,24 @@ class Window(QMainWindow):
                 bl.addWidget(file)
             if out:
                 line.addStretch()
-                line.addWidget(bubble)
-                line.addWidget(avatar, 0, Qt.AlignTop)
+                if copy_button:
+                    line.addWidget(copy_button, 0, Qt.AlignTop)
             else:
                 line.addWidget(avatar, 0, Qt.AlignTop)
-                line.addWidget(bubble)
+            line.addWidget(bubble)
+            if out:
+                line.addWidget(avatar, 0, Qt.AlignTop)
+            else:
+                if copy_button:
+                    line.addWidget(copy_button, 0, Qt.AlignTop)
                 line.addStretch()
             self.messages_layout.addWidget(row)
         QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if at_bottom else old_value))
 
     def send_text(self):
-        text = self.input.toPlainText()
-        if self.device and text.strip():
+        if self.device and self.input.toPlainText().strip():
             try:
-                self.store.send_text(self.device, text)
+                self.store.send_text(self.device, *self.input.message())
                 self.input.clear()
                 self.refresh()
             except Exception as error:
@@ -451,7 +606,7 @@ def format_size(size):
 
 STYLE = '''
         QMainWindow,QDialog { background:#f5f6f8; } QWidget { color:#202932; font-size:14px; }
-        QWidget#rail { background:#e6e9ed; } QLabel#logo { background:#08a66c; color:white; border-radius:12px; font-size:32px; min-height:44px; }
+        QWidget#rail { background:#e6e9ed; }
         QWidget#sidebar { background:#f8f9fb; border-right:1px solid #e2e5e9; } QLabel#brand {font-size:23px;font-weight:600;margin-bottom:16px;}
         QPushButton { border:0; border-radius:6px; padding:10px 15px; background:#ebeff2; }
         QPushButton:hover {background:#dfe5e9;} QPushButton:disabled {color:#a3a9ad;}
@@ -459,11 +614,14 @@ STYLE = '''
         QListWidget {border:0;background:transparent;outline:0;} QListWidget::item {border-radius:8px;padding-left:6px;}
         QListWidget::item:selected {background:#e6eaf0;color:#202932;} QWidget#header {background:#fafbfc;border-bottom:1px solid #e3e6e9;}
         QLabel#chatTitle {font-size:19px;font-weight:600;} QLabel#status {font-size:12px;color:#089362;}
+        QPushButton#renameButton {padding:6px 10px;} QPushButton#renameButton:focus {border:1px solid #57846f;padding:5px 9px;}
         QScrollArea,QWidget#chat {background:#f1f3f5;} QWidget#composer {background:white;border-top:1px solid #e3e6e9;}
         QTextEdit {border:0;background:white;font-size:16px;} QPushButton#toolButton {background:white;padding:5px 10px;}
         QPushButton#sendButton {background:#08a66c;color:white;min-width:70px;} QPushButton#sendButton:hover {background:#07915e;}
         QFrame#bubbleOut {background:#b6ef8c;border-radius:8px;} QFrame#bubbleIn {background:white;border-radius:8px;}
         QLabel#avatarOut {background:#dcebe3;border-radius:9px;color:#087a52;} QLabel#avatarIn {background:#dde6f4;border-radius:9px;color:#4c6e9b;}
+        QPushButton#copyMessage {color:#43515e;font-size:13px;min-width:50px;padding:6px;}
+        QPushButton#copyMessage:focus {border:1px solid #57846f;padding:5px;}
         QPushButton#fileButton {background:transparent;text-align:left;padding:4px;}
         QScrollBar:vertical {width:7px;background:transparent;} QScrollBar::handle:vertical {background:#cdd2d7;border-radius:3px;min-height:32px;}
         QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {height:0px;}

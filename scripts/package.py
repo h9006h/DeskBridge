@@ -33,7 +33,7 @@ def windows():
     (runtime / 'python313._pth').write_text('python313.zip\n.\nLib/site-packages\n../app\nimport site\n')
     app = folder / 'app'
     app.mkdir(exist_ok=True)
-    for name in ('app.py', 'transport.py', 'icon.svg'):
+    for name in ('app.py', 'transport.py', 'rich_text.py', 'icon.svg'):
         shutil.copy2(ROOT / 'desktop' / name, app / name)
     with zipfile.ZipFile(cache / 'adb-windows.zip') as z:
         for name in ('adb.exe', 'AdbWinApi.dll', 'AdbWinUsbApi.dll', 'NOTICE.txt', 'source.properties'):
@@ -69,7 +69,8 @@ def mac():
         '--distpath',str(RELEASE),'--workpath',str(BUILD/'pyinstaller'),'--specpath',str(BUILD),
         '--icon',str(icon),'--osx-bundle-identifier','cn.local.deskbridge.desktop',
         '--add-binary',str(sdk/'adb')+':platform-tools',
-        '--add-data',str(sdk/'NOTICE.txt')+':platform-tools',str(ROOT/'desktop/app.py')],check=True)
+        '--add-data',str(sdk/'NOTICE.txt')+':platform-tools',
+        '--add-data',str(ROOT/'desktop/icon.svg')+':.',str(ROOT/'desktop/app.py')],check=True)
     subprocess.run(['ditto','-c','-k','--sequesterRsrc','--keepParent',str(RELEASE/'随传.app'),str(RELEASE/'随传-macOS-Apple芯片.zip')],check=True)
 
 

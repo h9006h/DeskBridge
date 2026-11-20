@@ -24,6 +24,10 @@ PORT = 18765
 DISCOVERY_PORT = 18766
 MAX_FILE = 512 * 1024 * 1024
 MAX_JSON = 128 * 1024
+MAX_TEXT = 64 * 1024
+MAX_DEVICE_NAME = 80
+# JSON 转义可能把一个正文字符扩展为六个字节。
+MAX_TEXT_JSON = 12 * MAX_TEXT + 1024
 log = logging.getLogger('deskbridge')
 
 
@@ -63,13 +67,21 @@ class Store:
                 PRAGMA journal_mode=WAL;
                 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, name TEXT NOT NULL,
-                    token TEXT UNIQUE NOT NULL, seen REAL DEFAULT 0, route TEXT DEFAULT '');
+                    token TEXT UNIQUE NOT NULL, seen REAL DEFAULT 0, route TEXT DEFAULT '',
+                    alias TEXT NOT NULL DEFAULT '');
                 CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT,
                     id TEXT UNIQUE NOT NULL, device TEXT NOT NULL, direction TEXT NOT NULL,
-                    kind TEXT NOT NULL, text TEXT DEFAULT '', name TEXT DEFAULT '',
+                    kind TEXT NOT NULL, text TEXT DEFAULT '', html TEXT NOT NULL DEFAULT '', name TEXT DEFAULT '',
                     mime TEXT DEFAULT '', size INTEGER DEFAULT 0, path TEXT DEFAULT '',
                     sha256 TEXT DEFAULT '', time REAL NOT NULL);
             ''')
+            self.db.execute('BEGIN IMMEDIATE')
+            columns = {column['name'] for column in self.db.execute('PRAGMA table_info(messages)')}
+            if 'html' not in columns:
+                self.db.execute("ALTER TABLE messages ADD COLUMN html TEXT NOT NULL DEFAULT ''")
+            columns = {column['name'] for column in self.db.execute('PRAGMA table_info(devices)')}
+            if 'alias' not in columns:
+                self.db.execute("ALTER TABLE devices ADD COLUMN alias TEXT NOT NULL DEFAULT ''")
         with self.lock:
             row = self.db.execute("SELECT value FROM settings WHERE key='id'").fetchone()
             self.id = row[0] if row else str(uuid.uuid4())
@@ -96,7 +108,7 @@ class Store:
             with self.db:
                 self.db.execute('INSERT INTO devices(id,name,token) VALUES(?,?,?) '
                                 'ON CONFLICT(id) DO UPDATE SET name=excluded.name',
-                                (device, str(body.get('name', '手机'))[:80], token))
+                                (device, str(body.get('name', '手机'))[:MAX_DEVICE_NAME], token))
             return {'token': token, 'server': self.id, 'name': socket.gethostname()}
 
     def authenticate(self, token, route):
@@ -110,7 +122,18 @@ class Store:
 
     def devices(self):
         with self.lock:
-            return [dict(r) for r in self.db.execute('SELECT id,name,seen,route FROM devices ORDER BY name')]
+            return [dict(r) for r in self.db.execute(
+                "SELECT id, COALESCE(NULLIF(alias, ''), name) AS name, seen, route FROM devices ORDER BY name, id"
+            )]
+
+    def set_device_alias(self, device, alias):
+        alias = alias.strip()
+        if len(alias) > MAX_DEVICE_NAME:
+            raise ValueError(f'名称不能超过 {MAX_DEVICE_NAME} 个字符')
+        with self.lock, self.db:
+            cursor = self.db.execute('UPDATE devices SET alias=? WHERE id=?', (alias, device))
+            if not cursor.rowcount:
+                raise ValueError('找不到这台已配对的手机')
 
     def messages(self, device, after=0, limit=100):
         with self.lock:
@@ -121,6 +144,11 @@ class Store:
         with self.lock:
             row = self.db.execute('SELECT * FROM messages WHERE id=? AND device=?', (mid, device)).fetchone()
             return dict(row) if row else None
+
+    def recent_messages(self, device):
+        with self.lock:
+            rows = self.db.execute('SELECT * FROM messages WHERE device=? ORDER BY seq DESC LIMIT 300', (device,))
+            return [dict(row) for row in reversed(rows.fetchall())]
 
     def insert(self, device, direction, mid, kind, **fields):
         mid = str(uuid.UUID(mid))
@@ -136,10 +164,9 @@ class Store:
                             tuple(fields[n] for n in names))
             return self.message(mid, device)
 
-    def send_text(self, device, text):
-        if not text.strip() or len(text.encode('utf-8')) > 65536:
-            raise ValueError('文字为空或超过 64 KB')
-        return self.insert(device, 'out', str(uuid.uuid4()), 'text', text=text)
+    def send_text(self, device, text, html=''):
+        validate_text(text, html)
+        return self.insert(device, 'out', str(uuid.uuid4()), 'text', text=text, html=html)
 
     def send_file(self, device, source):
         source = Path(source)
@@ -176,7 +203,14 @@ def digest(path):
 
 
 def public_message(row):
-    return {k: v for k, v in row.items() if k not in ('path', 'device')}
+    return {k: v for k, v in row.items() if k not in ('path', 'device') and (k != 'html' or v)}
+
+
+def validate_text(text, html):
+    if not isinstance(text, str) or not text.strip() or len(text.encode('utf-8')) > MAX_TEXT:
+        raise ValueError('文字为空或超过 64 KB')
+    if not isinstance(html, str) or len(html.encode('utf-8')) > MAX_TEXT:
+        raise ValueError('富文本格式无效或超过 64 KB')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -198,9 +232,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def json_body(self):
+    def json_body(self, limit=MAX_JSON):
         length = int(self.headers.get('Content-Length', '0'))
-        if not 0 < length <= MAX_JSON:
+        if not 0 < length <= limit:
             raise ValueError('请求体过大或为空')
         body = json.loads(self.rfile.read(length))
         if not isinstance(body, dict):
@@ -230,7 +264,7 @@ class Handler(BaseHTTPRequestHandler):
         store = self.server.store
         url = urlparse(self.path)
         if method == 'GET' and url.path == '/info':
-            self.reply(200, {'server': store.id, 'name': socket.gethostname(), 'protocol': 1})
+            self.reply(200, {'server': store.id, 'name': socket.gethostname(), 'protocol': 1, 'richText': True})
             return
         if method == 'POST' and url.path == '/pair':
             self.reply(200, store.pair(self.client_address[0], self.json_body()))
@@ -252,11 +286,10 @@ class Handler(BaseHTTPRequestHandler):
                 total += amount
             self.reply(200, {'messages': page})
         elif method == 'POST' and url.path == '/text':
-            body = self.json_body()
-            value = body['text']
-            if not isinstance(value, str) or not value.strip() or len(value.encode()) > 65536:
-                raise ValueError('文字为空或超过 64 KB')
-            row = store.insert(device, 'in', body['id'], 'text', text=value)
+            body = self.json_body(MAX_TEXT_JSON)
+            text, html = body['text'], body.get('html', '')
+            validate_text(text, html)
+            row = store.insert(device, 'in', body['id'], 'text', text=text, html=html)
             self.reply(200, public_message(row))
         elif method == 'POST' and url.path == '/file':
             mid = str(uuid.UUID(self.headers['X-Message-Id']))
