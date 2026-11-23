@@ -56,6 +56,14 @@ class History extends SQLiteOpenHelper {
                 .put("mime", cursor.getString(2)).put("html", cursor.getString(3));
         }
     }
+    synchronized java.util.List<String> servers() {
+        java.util.List<String> result = new java.util.ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT DISTINCT server FROM messages WHERE server<>'' ORDER BY server", null)) {
+            while (cursor.moveToNext()) result.add(cursor.getString(0));
+        }
+        return result;
+    }
     synchronized void accept(String server, JSONObject row, String path) throws Exception {
         ContentValues v = new ContentValues();
         String id = row.getString("id");

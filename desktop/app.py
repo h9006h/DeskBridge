@@ -606,6 +606,10 @@ def format_size(size):
 
 STYLE = '''
         QMainWindow,QDialog { background:#f5f6f8; } QWidget { color:#202932; font-size:14px; }
+        QInputDialog QLabel {background:transparent;color:#202932;}
+        QInputDialog QLineEdit {background:#ffffff;color:#202932;border:1px solid #a8b3be;
+            border-radius:4px;padding:8px;selection-background-color:#245b9e;selection-color:#ffffff;}
+        QInputDialog QLineEdit:focus {border:1px solid #078b5b;}
         QWidget#rail { background:#e6e9ed; }
         QWidget#sidebar { background:#f8f9fb; border-right:1px solid #e2e5e9; } QLabel#brand {font-size:23px;font-weight:600;margin-bottom:16px;}
         QPushButton { border:0; border-radius:6px; padding:10px 15px; background:#ebeff2; }

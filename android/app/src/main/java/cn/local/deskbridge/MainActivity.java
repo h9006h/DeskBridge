@@ -37,12 +37,26 @@ public class MainActivity extends Activity {
     private static final long MAX_FILE = 512L*1024*1024;
     private static final int MAX_TEXT = 64*1024;
     private final ExecutorService imports = Executors.newSingleThreadExecutor();
+    private final ExecutorService controls = Executors.newSingleThreadExecutor();
+    private long connectionVersion;
+    private static final class Session {
+        final String server, token, wifi;
+        final long version;
+        boolean richText;
+        Session(String server, String token, String wifi, long version) {
+            this.server=server; this.token=token; this.wifi=wifi; this.version=version;
+        }
+    }
+    private synchronized Session session() { return new Session(server,token,wifi,connectionVersion); }
+    private static final class StaleSession extends IOException {}
+    private synchronized void requireCurrent(Session target) throws StaleSession {
+        if (!alive || target.version!=connectionVersion) throw new StaleSession();
+    }
     private final Map<String, JSONObject> candidates = new ConcurrentHashMap<>();
     private volatile boolean alive = true, visible;
     private volatile String status = "", error = "", endpoint = "", peer = "电脑";
     private volatile String server = "", token = "", wifi = "";
-    private String device, saveId;
-    private boolean peerRichText;
+    private String device, saveId, filePickServer;
     private History history;
     private SharedPreferences prefs;
     private WebView web;
@@ -56,6 +70,7 @@ public class MainActivity extends Activity {
         prefs.edit().putString("device", device).apply();
         server = prefs.getString("server", ""); token = prefs.getString("token", ""); wifi = prefs.getString("wifi", "");
         peer = prefs.getString("peer", "电脑"); history = new History(this);
+        rememberComputer();
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
         web.getSettings().setAllowFileAccess(false);
@@ -99,7 +114,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() { super.onResume(); visible = true; if (multicast != null && !multicast.isHeld()) multicast.acquire(); }
     @Override protected void onPause() { super.onPause(); visible = false; if (multicast != null && multicast.isHeld()) multicast.release(); }
-    @Override protected void onDestroy() { alive = false; imports.shutdown(); web.destroy(); super.onDestroy(); }
+    @Override protected void onDestroy() { alive = false; imports.shutdown(); controls.shutdown(); web.destroy(); super.onDestroy(); }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); handleIntent(intent); }
 
     private void handleIntent(Intent intent) {
@@ -129,20 +144,30 @@ public class MainActivity extends Activity {
 
     class Bridge {
         @JavascriptInterface public String state() {
+            synchronized (MainActivity.this) {
             try {
                 JSONArray list = new JSONArray();
                 for (JSONObject value : candidates.values()) list.put(value);
                 return new JSONObject().put("peer", peer).put("status", status).put("error", error)
-                    .put("paired", !token.isEmpty()).put("candidates", list).put("messages", history.rows(server, false)).toString();
+                    .put("server", server).put("paired", !token.isEmpty()).put("candidates", list).put("messages", history.rows(server, false)).toString();
             } catch (Exception ex) { return "{}"; }
+            }
         }
-        @JavascriptInterface public boolean sendText(String text, String html) { return queueText(text, html); }
-        @JavascriptInterface public void pick(boolean image) { runOnUiThread(()-> {
+        @JavascriptInterface public boolean sendText(String text, String html, String expectedServer) {
+            synchronized (MainActivity.this) {
+                if (!server.equals(expectedServer)) return false;
+                return queueText(text, html);
+            }
+        }
+        @JavascriptInterface public void pick(boolean image, String expectedServer) { runOnUiThread(()-> {
+            if (!server.equals(expectedServer)) return;
+            filePickServer = expectedServer;
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(image ? "image/*" : "*/*")
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(intent, 10);
         }); }
         @JavascriptInterface public void connect() { runOnUiThread(()->connectionDialog()); }
+        @JavascriptInterface public void computers() { controls.submit(()->computerDialog()); }
         @JavascriptInterface public void save(String id) { runOnUiThread(()->saveDialog(id)); }
         @JavascriptInterface public String paste() {
             ClipboardManager clipboard = (ClipboardManager)getSystemService(CLIPBOARD_SERVICE);
@@ -170,7 +195,7 @@ public class MainActivity extends Activity {
         return "";
     }
 
-    private boolean queueText(String text, String html) {
+    private synchronized boolean queueText(String text, String html) {
         if (text.trim().isEmpty()) return false;
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("文字不能超过 64 KB"); return false; }
         if (html.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("富文本格式不能超过 64 KB"); return false; }
@@ -178,8 +203,10 @@ public class MainActivity extends Activity {
         return true;
     }
     private void importUris(List<Uri> uris) {
+        importUris(uris, server);
+    }
+    private void importUris(List<Uri> uris, String target) {
         // 立即复制分享授权中的流，之后无需依赖原相册临时 URI 的有效期。
-        final String target = server;
         imports.submit(()-> {
             for (Uri uri : uris) {
                 File file = null;
@@ -224,7 +251,8 @@ public class MainActivity extends Activity {
             List<Uri> list = new ArrayList<>();
             if(data.getClipData()!=null) for(int i=0;i<data.getClipData().getItemCount();i++) list.add(data.getClipData().getItemAt(i).getUri());
             else if(data.getData()!=null) list.add(data.getData());
-            importUris(list);
+            if (filePickServer != null) importUris(list, filePickServer);
+            filePickServer = null;
         } else if(request==11 && data.getData()!=null) {
             final String id=saveId; final Uri target=data.getData();
             imports.submit(()-> {
@@ -252,8 +280,52 @@ public class MainActivity extends Activity {
             dialog.dismiss(); imports.submit(()->pair(host,value));
         })); dialog.show();
     }
+    // Connection credentials stay in app-private preferences, never in the WebView state.
+    private void rememberComputer() {
+        if (server.isEmpty()) return;
+        try {
+            JSONObject row = new JSONObject().put("name", peer).put("token", token).put("wifi", wifi);
+            prefs.edit().putString("computer_" + server, row.toString()).apply();
+        } catch (org.json.JSONException ignored) {}
+    }
+    private void computerDialog() {
+        try {
+            LinkedHashSet<String> ids = new LinkedHashSet<>();
+            if (!server.isEmpty()) ids.add(server);
+            for (String key : prefs.getAll().keySet())
+                if (key.startsWith("computer_")) ids.add(key.substring(9));
+            ids.addAll(history.servers());
+            List<String> computers = new ArrayList<>(ids);
+            String[] labels = new String[computers.size()];
+            for (int i = 0; i < labels.length; i++) {
+                String id = computers.get(i);
+                JSONObject row = new JSONObject(prefs.getString("computer_" + id, "{}"));
+                labels[i] = row.optString("name", "历史电脑") + " · " + id.substring(0, Math.min(8, id.length()))
+                    + (id.equals(server) ? "（当前）" : "")
+                    + (row.optString("token").isEmpty() ? "（需重新配对）" : "");
+            }
+            runOnUiThread(()->new AlertDialog.Builder(this).setTitle("选择电脑 · 可离线查看记录")
+                .setItems(labels, (dialog, which)->controls.submit(()->selectComputer(computers.get(which))))
+                .setPositiveButton("连接新电脑", (dialog, which)->connectionDialog())
+                .setNegativeButton("取消", null).show());
+        } catch (Exception ex) { fail("无法读取电脑列表"); }
+    }
+    private synchronized void selectComputer(String id) {
+        try {
+            JSONObject row = new JSONObject(prefs.getString("computer_" + id, "{}"));
+            rememberComputer();
+            connectionVersion++;
+            server = id; peer = row.optString("name", "历史电脑");
+            token = row.optString("token"); wifi = row.optString("wifi");
+            endpoint = ""; status = "";
+            error = token.isEmpty() ? "已显示本地记录；发送和同步前请点击连接重新配对。" : "";
+            prefs.edit().putString("server", server).putString("peer", peer)
+                .putString("token", token).putString("wifi", wifi).apply();
+        } catch (Exception ex) { fail("无法切换电脑"); }
+    }
     private String normalize(String host){return "http://"+host+(host.contains(":")?"":":18765");}
-    private synchronized void pair(String host,String code) {
+    private void pair(String host,String code) {
+        Session previous=session();
         try {
             discover();
             LinkedHashSet<String> urls=new LinkedHashSet<>(); urls.add("http://127.0.0.1:18765");
@@ -262,18 +334,24 @@ public class MainActivity extends Activity {
             Exception last=new IOException("未发现电脑，请打开电脑端或输入电脑地址");
             for(String url:urls) {
                 try {
+                    requireCurrent(previous);
                     JSONObject body=new JSONObject().put("device",device).put("name",android.os.Build.MODEL).put("code",code);
                     JSONObject response=json(url,"/pair",body,"");
                     String next=response.getString("server");
+                    synchronized(this) {
+                    requireCurrent(previous);
+                    connectionVersion++;
                     server=next;token=response.getString("token");peer=response.getString("name");
                     if(!host.isEmpty())wifi=host;
                     else if(!url.contains("127.0.0.1"))wifi=new URL(url).getAuthority();
                     prefs.edit().putString("server",server).putString("token",token).putString("peer",peer).putString("wifi",wifi).apply();
+                    endpoint="";status="";rememberComputer();
                     history.assign(server);error="";return;
-                } catch(Exception ex){last=ex;}
+                    }
+                } catch(StaleSession ex){return;} catch(Exception ex){last=ex;}
             }
             throw last;
-        } catch(Exception ex){fail("连接失败："+ex.getMessage());}
+        } catch(Exception ex){synchronized(this){if(previous.version==connectionVersion)fail("连接失败："+ex.getMessage());}}
     }
     private void discover() {
         try(DatagramSocket sock=new DatagramSocket()) {
@@ -296,61 +374,83 @@ public class MainActivity extends Activity {
     }
     private void networkLoop() {
         while(alive) {
+            Session target=session();
             try {
                 if(!visible){Thread.sleep(500);continue;}
                 if(System.currentTimeMillis()-lastDiscovery>10000){discover();lastDiscovery=System.currentTimeMillis();}
-                synchronized(MainActivity.this) {
-                if(token.isEmpty()){status="";Thread.sleep(1000);continue;}
-                String active=selectEndpoint();
-                if(active.isEmpty()){endpoint="";status="";Thread.sleep(1500);continue;}
-                endpoint=active;status=active.contains("127.0.0.1")?"ADB":"Wi-Fi";
-                // 先同步回执，再重试队列；跨连接切换仍使用原消息 UUID。
-                sync(active);
-                history.assign(server);
-                JSONArray pending=history.rows(server,true);
+                requireCurrent(target);
+                if(target.token.isEmpty()){Thread.sleep(500);continue;}
+                String active=selectEndpoint(target);
+                synchronized(this) {
+                    requireCurrent(target);
+                    endpoint=active;status=active.isEmpty()?"":active.contains("127.0.0.1")?"ADB":"Wi-Fi";
+                }
+                if(active.isEmpty()){Thread.sleep(500);continue;}
+                // 网络 I/O 不占用界面锁，每轮固定电脑身份和凭据。
+                sync(active,target);
+                synchronized(this){requireCurrent(target);history.assign(target.server);}
+                JSONArray pending=history.rows(target.server,true);
                 for(int i=0;i<pending.length();i++) {
+                    requireCurrent(target);
                     JSONObject row=pending.getJSONObject(i), response;
                     if(row.getString("kind").equals("text")) {
-                        JSONObject body = new JSONObject().put("id", row.getString("id")).put("text", row.getString("text"));
-                        if (peerRichText && !row.optString("html").isEmpty()) body.put("html", row.getString("html"));
-                        response = json(active, "/text", body, token);
-                    } else response=upload(active,row);
-                    history.accept(server,response,null);
+                        JSONObject body=new JSONObject().put("id",row.getString("id")).put("text",row.getString("text"));
+                        if(target.richText&&!row.optString("html").isEmpty())body.put("html",row.getString("html"));
+                        response=json(active,"/text",body,target.token);
+                    } else response=upload(active,row,target);
+                    synchronized(this){requireCurrent(target);history.accept(target.server,response,null);}
                 }
-                sync(active);if(error.startsWith("传输未完成"))error="";
-                }
-                Thread.sleep(1500);
-            }catch(Exception ex){status="";fail("传输未完成，将自动重试："+ex.getMessage());try{Thread.sleep(2500);}catch(InterruptedException ignored){}}
+                sync(active,target);
+                synchronized(this){requireCurrent(target);if(error.startsWith("传输未完成"))error="";}
+                Thread.sleep(500);
+            }catch(StaleSession ex){
+                // 切换后丢弃旧请求的界面状态，下一轮使用新电脑。
+            }catch(Exception ex){
+                synchronized(this){if(target.version==connectionVersion){status="";fail("传输未完成，将自动重试："+ex.getMessage());}}
+                try{Thread.sleep(500);}catch(InterruptedException ignored){}
+            }
         }
     }
-    private String selectEndpoint(){
+    private String selectEndpoint(Session target)throws Exception {
         LinkedHashSet<String> urls=new LinkedHashSet<>();urls.add("http://127.0.0.1:18765");
-        if(!wifi.isEmpty())urls.add(normalize(wifi));
-        JSONObject row=candidates.get(server);if(row!=null)urls.add(row.optString("url"));
-        for(String url:urls)try{
-            JSONObject info=json(url,"/info",null,"");
-            if(server.equals(info.getString("server"))){
-                peerRichText = info.optBoolean("richText");
-                if(!url.contains("127.0.0.1")){wifi=new URL(url).getAuthority();prefs.edit().putString("wifi",wifi).apply();}
-                // ADB 首次配对也学习同一电脑的 LAN 地址，拔线后无需重新配对。
-                JSONObject lan=candidates.get(server);if(lan!=null){wifi=new URL(lan.getString("url")).getAuthority();prefs.edit().putString("wifi",wifi).apply();}
-                return url;
-            }
-        }catch(Exception ignored){}return "";
+        if(!target.wifi.isEmpty())urls.add(normalize(target.wifi));
+        JSONObject row=candidates.get(target.server);if(row!=null)urls.add(row.optString("url"));
+        for(String url:urls){
+            requireCurrent(target);
+            try{
+                JSONObject info=json(url,"/info",null,"");
+                if(target.server.equals(info.getString("server"))){
+                    synchronized(this){
+                        requireCurrent(target);
+                        target.richText=info.optBoolean("richText");
+                        if(!url.contains("127.0.0.1"))wifi=new URL(url).getAuthority();
+                        JSONObject lan=candidates.get(target.server);if(lan!=null)wifi=new URL(lan.getString("url")).getAuthority();
+                        prefs.edit().putString("wifi",wifi).apply();rememberComputer();
+                    }
+                    return url;
+                }
+            }catch(StaleSession ex){throw ex;}catch(Exception ignored){}
+        }
+        return "";
     }
-    private void sync(String active)throws Exception {
-        long after=prefs.getLong("cursor_"+server,0);
-        JSONObject response=json(active,"/messages?after="+after,null,token);
+    private void sync(String active,Session target)throws Exception {
+        requireCurrent(target);
+        long after=prefs.getLong("cursor_"+target.server,0);
+        JSONObject response=json(active,"/messages?after="+after,null,target.token);
         JSONArray rows=response.getJSONArray("messages");
         for(int i=0;i<rows.length();i++) {
+            requireCurrent(target);
             JSONObject row=rows.getJSONObject(i);String path=null;
             if(row.getString("kind").equals("file")&&row.getString("direction").equals("out")) {
                 JSONObject old=history.find(row.getString("id"));
                 if(old!=null&&new File(old.optString("path")).isFile())path=old.getString("path");
-                else path=download(active,row);
+                else path=download(active,row,target);
             }
-            history.accept(server,row,path);after=row.getLong("seq");
-            prefs.edit().putLong("cursor_"+server,after).apply();
+            synchronized(this){
+                requireCurrent(target);
+                history.accept(target.server,row,path);after=row.getLong("seq");
+                prefs.edit().putLong("cursor_"+target.server,after).apply();
+            }
         }
     }
     private HttpURLConnection connection(String url,String path,String auth)throws Exception {
@@ -370,32 +470,33 @@ public class MainActivity extends Activity {
     }
     private JSONObject json(String url,String path,JSONObject body,String auth)throws Exception {
         HttpURLConnection c=connection(url,path,auth);
+        c.setReadTimeout(1500);
         try{
             if(body!=null){byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(bytes.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(bytes);}}
             return readJSON(c);
         }finally{c.disconnect();}
     }
-    private JSONObject upload(String url,JSONObject row)throws Exception {
+    private JSONObject upload(String url,JSONObject row,Session target)throws Exception {
         File file=new File(row.getString("path"));if(!file.isFile())throw new IOException("待发送文件不存在");
-        HttpURLConnection c=connection(url,"/file",token);
+        HttpURLConnection c=connection(url,"/file",target.token);
         try{
             c.setRequestMethod("POST");c.setDoOutput(true);c.setFixedLengthStreamingMode(file.length());
             c.setRequestProperty("Content-Type","application/octet-stream");c.setRequestProperty("X-Message-Id",row.getString("id"));
             c.setRequestProperty("X-Filename",android.util.Base64.encodeToString(row.getString("name").getBytes(StandardCharsets.UTF_8),android.util.Base64.NO_WRAP));
             c.setRequestProperty("X-Mime",row.getString("mime"));c.setRequestProperty("X-SHA256",row.getString("sha256"));
-            try(InputStream in=new FileInputStream(file);OutputStream out=c.getOutputStream()){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1)out.write(buffer,0,n);}
+            try(InputStream in=new FileInputStream(file);OutputStream out=c.getOutputStream()){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){requireCurrent(target);out.write(buffer,0,n);}}
             return readJSON(c);
         }finally{c.disconnect();}
     }
-    private String download(String url,JSONObject row)throws Exception {
+    private String download(String url,JSONObject row,Session target)throws Exception {
         File folder=new File(getFilesDir(),"files");folder.mkdirs();
         File file=new File(folder,row.getString("id")),temp=new File(folder,row.getString("id")+".part");
-        HttpURLConnection c=connection(url,"/file/"+row.getString("id"),token);
+        HttpURLConnection c=connection(url,"/file/"+row.getString("id"),target.token);
         try{
             if(c.getResponseCode()!=200)throw new IOException("文件下载失败");
             if(row.getLong("size")>MAX_FILE)throw new IOException("文件超过 512 MB");
             MessageDigest sha=MessageDigest.getInstance("SHA-256");long total=0;
-            try(InputStream in=c.getInputStream();OutputStream out=new FileOutputStream(temp)){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){total+=n;if(total>MAX_FILE)throw new IOException("文件超过 512 MB");out.write(buffer,0,n);sha.update(buffer,0,n);}}
+            try(InputStream in=c.getInputStream();OutputStream out=new FileOutputStream(temp)){byte[] buffer=new byte[65536];int n;while((n=in.read(buffer))!=-1){requireCurrent(target);total+=n;if(total>MAX_FILE)throw new IOException("文件超过 512 MB");out.write(buffer,0,n);sha.update(buffer,0,n);}}
             if(total!=row.getLong("size")||!hex(sha.digest()).equals(row.getString("sha256")))throw new IOException("文件校验失败");
             if(!temp.renameTo(file))throw new IOException("无法保存接收文件");return file.getAbsolutePath();
         }finally{c.disconnect();temp.delete();}
