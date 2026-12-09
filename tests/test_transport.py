@@ -81,6 +81,32 @@ class TransferTest(unittest.TestCase):
         finally:
             again.db.close()
 
+    def test_unpaired_queue_persists_and_goes_only_to_first_phone(self):
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / '离线文件.txt'
+            source.write_bytes(b'offline attachment')
+            store = Store(root)
+            queued = store.send_text('', '配对前排队')
+            file = store.send_file('', source)
+            store.db.close()
+
+            store = Store(root)
+            try:
+                self.assertEqual([row['id'] for row in store.recent_messages('')], [queued['id'], file['id']])
+                second = str(uuid.uuid4())
+                for device, name in ((self.device, '末尾手机'), (second, '开头手机')):
+                    store.pair('127.0.0.1', {'device': device, 'name': name, 'code': store.code})
+                self.assertEqual(store.recent_messages(''), [])
+                self.assertEqual(store.recent_messages(second), [])
+                offline = store.send_text(self.device, '已配对的离线手机')
+                late = store.send_file('', source)
+                rows = store.messages(self.device)
+                self.assertEqual([row['id'] for row in rows], [queued['id'], file['id'], offline['id'], late['id']])
+                self.assertEqual(Path(rows[1]['path']).read_bytes(), b'offline attachment')
+                self.assertEqual(store.messages(second), [])
+            finally:
+                store.db.close()
+
     def test_text_retry_and_device_isolation(self):
         mid = str(uuid.uuid4())
         body = {'id':mid,'text':'中文、换行\nhello <script> 和 emoji 📷'}

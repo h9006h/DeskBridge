@@ -53,6 +53,9 @@ def addresses():
     return sorted(found)
 
 
+DEVICE_ONLINE_SECONDS = 12
+
+
 class Store:
     def __init__(self, root):
         self.root = Path(root)
@@ -90,6 +93,7 @@ class Store:
                     self.db.execute("INSERT INTO settings VALUES('id',?)", (self.id,))
         self.code = f'{secrets.randbelow(1000000):06d}'
         self.attempts = {}
+        self.connections = {}
 
     def pair(self, ip, body):
         now = time.monotonic()
@@ -109,6 +113,10 @@ class Store:
                 self.db.execute('INSERT INTO devices(id,name,token) VALUES(?,?,?) '
                                 'ON CONFLICT(id) DO UPDATE SET name=excluded.name',
                                 (device, str(body.get('name', '手机'))[:MAX_DEVICE_NAME], token))
+                self.db.execute("UPDATE messages SET device=(SELECT id FROM devices ORDER BY rowid LIMIT 1) "
+                                "WHERE device='' AND direction='out'")
+            paired_at = time.monotonic()
+            self.connections[device] = (paired_at, paired_at, paired_at)
             return {'token': token, 'server': self.id, 'name': socket.gethostname()}
 
     def authenticate(self, token, route):
@@ -116,15 +124,26 @@ class Store:
             row = self.db.execute('SELECT id FROM devices WHERE token=?', (token,)).fetchone()
             if not row:
                 raise PermissionError('请重新配对')
+            device = row[0]
             with self.db:
-                self.db.execute('UPDATE devices SET seen=?,route=? WHERE id=?', (time.time(), route, row[0]))
-            return row[0]
+                self.db.execute('UPDATE devices SET seen=?,route=? WHERE id=?', (time.time(), route, device))
+            now = time.monotonic()
+            last_activity, connected_at, paired_at = self.connections.get(device, (0, 0, 0))
+            if not connected_at or now - last_activity >= DEVICE_ONLINE_SECONDS:
+                connected_at = now
+            self.connections[device] = (now, connected_at, paired_at)
+            return device
 
     def devices(self):
         with self.lock:
-            return [dict(r) for r in self.db.execute(
+            rows = self.db.execute(
                 "SELECT id, COALESCE(NULLIF(alias, ''), name) AS name, seen, route FROM devices ORDER BY name, id"
-            )]
+            )
+            devices = []
+            for row in rows:
+                _, connected_at, paired_at = self.connections.get(row['id'], (0, 0, 0))
+                devices.append(dict(row, connected_at=connected_at, paired_at=paired_at))
+            return devices
 
     def set_device_alias(self, device, alias):
         alias = alias.strip()
@@ -153,6 +172,11 @@ class Store:
     def insert(self, device, direction, mid, kind, **fields):
         mid = str(uuid.UUID(mid))
         with self.lock, self.db:
+            if direction == 'out' and not device:
+                # 文件入队时复制可能刚完成，期间第一台手机可能已经配对。
+                self.db.execute('BEGIN IMMEDIATE')
+                first = self.db.execute('SELECT id FROM devices ORDER BY rowid LIMIT 1').fetchone()
+                device = first['id'] if first else ''
             prior = self.db.execute('SELECT * FROM messages WHERE id=?', (mid,)).fetchone()
             if prior:
                 if prior['device'] != device or prior['direction'] != direction:

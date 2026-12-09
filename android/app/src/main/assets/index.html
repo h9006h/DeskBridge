@@ -5,6 +5,7 @@
 .bubble a,#input a{color:#145b9c;text-decoration:underline}.bubble a{pointer-events:none}.bubble p,#input p{margin-block:0}.bubble.rich{white-space:normal}
 .bubble.text{min-width:0}.copy-message{flex:none;min-width:58px;min-height:44px;padding:0 6px;border-radius:8px;background:#e8edf0;color:#43515e;font-size:13px}.copy-message:active{background:#dbe3e8}
 #computers{background:#e8edf0;color:#202932;border-radius:6px;padding:10px 8px;font-size:14px;flex:none}header{padding-inline:12px;gap:8px}
+.actions{justify-content:space-between;align-items:center}#latest{background:#e8edf0;color:#43515e;border-radius:6px;min-height:44px;padding:0 12px;font-size:14px}#latest:disabled{opacity:.5}
 </style></head><body>
 <header>
 <svg class="logo" viewBox="0 0 108 108" aria-hidden="true">
@@ -13,12 +14,22 @@
   <path d="M24 41H83M69 27L83 41L69 55M84 67H25M39 53L25 67L39 81" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
 </svg><h1 id="peer">电脑</h1><span id="dot" class="dot" role="img"></span><button id="computers" aria-label="选择电脑查看聊天记录">电脑 ▾</button><button id="connect">连接电脑</button></header>
 <main id="chat" aria-label="聊天记录"></main><div id="error" role="alert"></div>
-<footer><div class="tools"><button id="images">图片</button><button id="files">文件</button><button id="paste">粘贴</button></div><div id="input" role="textbox" aria-multiline="true" aria-label="输入文字" contenteditable="true"></div><div class="actions"><button id="send">发送</button></div></footer>
+<footer><div class="tools"><button id="images">图片</button><button id="videos">视频</button><button id="files">文件</button><button id="paste">粘贴</button></div><div id="input" role="textbox" aria-multiline="true" aria-label="输入文字" contenteditable="true"></div><div class="actions"><button id="latest" disabled>跳到最新</button><button id="send">发送</button></div></footer>
 <script>
 const $=id=>document.getElementById(id);let signature='',initialized=false;
+const chat=$('chat');
+let followLatest=true;
+function jumpToLatest(){
+    followLatest=true;
+    chat.scrollTop=chat.scrollHeight;
+}
+$('latest').onclick=jumpToLatest;
+chat.addEventListener('scroll',()=>{
+    followLatest=chat.scrollHeight-chat.scrollTop-chat.clientHeight<100;
+});
 $('computers').onclick=()=>Native.computers();
 let currentServer=null;const drafts=new Map();
-$('connect').onclick=()=>Native.connect();$('images').onclick=()=>Native.pick(true,currentServer||'');$('files').onclick=()=>Native.pick(false,currentServer||'');
+$('connect').onclick=()=>Native.connect();$('images').onclick=()=>Native.pick('image/*',currentServer||'');$('videos').onclick=()=>Native.pick('video/*',currentServer||'');$('files').onclick=()=>Native.pick('*/*',currentServer||'');
 const editor=$('input');
 let pastedMessage=null;
 const richTags=new Set('a b blockquote br code del div em font h1 h2 h3 h4 h5 h6 hr i li ol p pre s span strike strong sub sup u ul'.split(' '));
@@ -200,11 +211,11 @@ function renderText(row,bubble,message){
     bubble.addEventListener('contextmenu',e=>{e.preventDefault();cancelPress();copyFromGesture()});
 }
 function size(n){return n>=1048576?(n/1048576).toFixed(1)+' MB':(n/1024).toFixed(1)+' KB'}
-function update(){try{const state=JSON.parse(Native.state());$('peer').textContent=state.peer||'电脑';$('dot').className='dot'+(state.status?' online':'');$('dot').setAttribute('aria-label',state.status||'未连接');$('connect').textContent=state.paired?'连接':'连接电脑';$('error').textContent=state.error||'';$('error').style.display=state.error?'block':'none';
+function update(){try{const state=JSON.parse(Native.state());$('peer').textContent=state.peer||'电脑';$('dot').className='dot'+(state.status?' online':'');$('dot').setAttribute('aria-label',state.status||'未连接');$('connect').textContent=state.paired?'连接':'连接电脑';$('send').textContent=state.status?'发送':'加入待发送';$('error').textContent=state.error||'';$('error').style.display=state.error?'block':'none';
 if(currentServer!==state.server){if(currentServer!==null)drafts.set(currentServer,editor.innerHTML);editor.innerHTML=drafts.get(state.server)||'';pastedMessage=null;currentServer=state.server;signature='';initialized=false;}
-const messages=state.messages||[];const next=JSON.stringify(messages);if(next===signature)return;signature=next;const chat=$('chat');const bottom=!initialized||chat.scrollHeight-chat.scrollTop-chat.clientHeight<100;const old=chat.scrollTop;chat.replaceChildren();
+const messages=state.messages||[];const next=JSON.stringify(messages);if(next===signature)return;signature=next;$('latest').disabled=!messages.length;const bottom=!initialized||followLatest;const old=chat.scrollTop;chat.replaceChildren();
 for(const message of messages.slice().reverse()){const row=document.createElement('div');row.className='row '+message.direction;const avatar=document.createElement('div');avatar.className='avatar';avatar.textContent=message.direction==='out'?'手':'电';const bubble=document.createElement('div');bubble.className='bubble';row.append(avatar,bubble);
-if(message.kind==='text'){renderText(row,bubble,message)}else{bubble.classList.add('file');if(message.mime.startsWith('image/')&&message.path){const image=document.createElement('img');image.src='https://local.deskbridge/thumb/'+encodeURIComponent(message.id);image.alt=message.name;image.onload=()=>{if(bottom)chat.scrollTop=chat.scrollHeight};image.onerror=()=>image.remove();bubble.append(image)}const name=document.createElement('span');name.className='filename';name.textContent=message.name;const bytes=document.createElement('span');bytes.className='size';bytes.textContent=size(message.size);bubble.append(name,bytes);bubble.onclick=()=>Native.save(message.id)}if(message.status==='pending'){const dot=document.createElement('span');dot.className='pending';dot.setAttribute('aria-label','待发送');row.append(dot)}chat.append(row)}initialized=true;requestAnimationFrame(()=>chat.scrollTop=bottom?chat.scrollHeight:old);
+if(message.kind==='text'){renderText(row,bubble,message)}else{bubble.classList.add('file');if(message.mime.startsWith('image/')&&message.path){const image=document.createElement('img');image.src='https://local.deskbridge/thumb/'+encodeURIComponent(message.id);image.alt=message.name;image.onload=()=>{if(followLatest&&chat.contains(image))jumpToLatest()};image.onerror=()=>image.remove();bubble.append(image)}const name=document.createElement('span');name.className='filename';name.textContent=message.name;const bytes=document.createElement('span');bytes.className='size';bytes.textContent=size(message.size);bubble.append(name,bytes);bubble.onclick=()=>Native.save(message.id)}if(message.status==='pending'){const dot=document.createElement('span');dot.className='pending';dot.setAttribute('aria-label','待发送');row.append(dot)}chat.append(row)}initialized=true;if(bottom)jumpToLatest();else chat.scrollTop=old;
 }catch(error){}}
 setInterval(update,900);update();
 </script></body></html>

@@ -14,7 +14,7 @@ from PySide6.QtGui import QDesktopServices, QPixmap, QFont, QDrag, QTextCursor, 
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout,
     QLabel, QPushButton, QListWidget, QListWidgetItem, QTextEdit, QScrollArea, QFileDialog,
     QMessageBox, QDialog, QFrame, QSplitter, QMenu, QInputDialog, QSizePolicy)
-from transport import Service, data_dir, addresses
+from transport import DEVICE_ONLINE_SECONDS, Service, data_dir, addresses
 from rich_text import clean_html
 
 
@@ -280,6 +280,9 @@ class Window(QMainWindow):
         self.device = None
         self.last = None
         self.device_rows = []
+        self.drafts = {}
+        self.last_connection = 0
+        self.pairing_dialog = None
         self.pool = ThreadPoolExecutor(max_workers=2)
         self.events = Events()
         self.events.done.connect(self.finished)
@@ -322,7 +325,7 @@ class Window(QMainWindow):
         pair.clicked.connect(self.pair_dialog)
         sl.addWidget(pair)
         self.devices = QListWidget()
-        self.devices.currentRowChanged.connect(self.select_device)
+        self.devices.currentRowChanged.connect(self.refresh)
         self.devices.setContextMenuPolicy(Qt.CustomContextMenu)
         self.devices.customContextMenuRequested.connect(self.device_menu)
         sl.addWidget(self.devices)
@@ -335,7 +338,7 @@ class Window(QMainWindow):
         header.setObjectName('header')
         hl = QHBoxLayout(header)
         hl.setContentsMargins(26, 21, 26, 21)
-        self.title = QLabel('手机')
+        self.title = QLabel('待连接手机')
         self.title.setObjectName('chatTitle')
         self.title.setTextFormat(Qt.PlainText)
         self.title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -377,6 +380,10 @@ class Window(QMainWindow):
         self.input.send.connect(self.send_text)
         cl.addWidget(self.input)
         bottom = QHBoxLayout()
+        self.latest = QPushButton('跳到最新')
+        self.latest.setEnabled(False)
+        self.latest.clicked.connect(self.jump_to_latest)
+        bottom.addWidget(self.latest)
         bottom.addStretch()
         self.send = QPushButton('发送')
         self.send.setObjectName('sendButton')
@@ -413,7 +420,10 @@ class Window(QMainWindow):
         close = QPushButton('完成')
         close.clicked.connect(dialog.accept)
         box.addWidget(close)
+        self.pairing_dialog = (dialog, time.monotonic())
         dialog.exec()
+        self.pairing_dialog = None
+        dialog.deleteLater()
 
     def device_menu(self, position):
         index = self.devices.indexAt(position).row()
@@ -453,54 +463,82 @@ class Window(QMainWindow):
         else:
             self.refresh()
 
-    def refresh(self):
+    def refresh(self, selected_index=None):
         # QDrag 在本地事件循环中等待外部窗口；期间不能删除正在拖动的气泡。
         if self.property('fileDragActive') or self.property('textMenuActive'):
             return
         rows = self.store.devices()
+        newest = max(rows, key=lambda row: row['connected_at'], default=None)
+        target = self.device
+        if selected_index is not None and 0 <= selected_index < len(self.device_rows):
+            target = self.device_rows[selected_index][0]
+        if newest and newest['connected_at'] > self.last_connection:
+            self.last_connection = newest['connected_at']
+            target = newest['id']
+        if self.pairing_dialog:
+            dialog, opened_at = self.pairing_dialog
+            paired = max(rows, key=lambda row: row['paired_at'], default=None)
+            if paired and paired['paired_at'] > opened_at:
+                target = paired['id']
+                dialog.accept()
+
         identity = [(r['id'], r['name']) for r in rows]
+        self.devices.blockSignals(True)
         if identity != self.device_rows:
             self.device_rows = identity
-            self.devices.blockSignals(True)
             self.devices.clear()
             for row in rows:
                 item = QListWidgetItem('▣   ' + row['name'])
                 item.setToolTip(f"<span>{escape(row['name'])}</span>")
                 item.setSizeHint(QSize(200, 70))
                 self.devices.addItem(item)
-            index = next((i for i, r in enumerate(rows) if r['id'] == self.device), 0 if rows else -1)
-            self.devices.setCurrentRow(index)
-            self.devices.blockSignals(False)
-            self.select_device(index)
-        self.input.setEnabled(bool(self.device))
-        self.send.setEnabled(bool(self.device))
+        index = next((i for i, r in enumerate(rows) if r['id'] == target), 0 if rows else -1)
+        self.devices.setCurrentRow(index)
+        self.devices.blockSignals(False)
+        self.select_device(index)
         row = next((r for r in rows if r['id'] == self.device), None)
-        self.status.setText('●' if row and time.time() - row['seen'] < 12 else '')
+        online = row and time.time() - row['seen'] < DEVICE_ONLINE_SECONDS
+        self.status.setText('●' if online else '离线' if row else '')
         self.status.setToolTip(row['route'] if row else '')
-        if self.device:
-            messages = self.store.recent_messages(self.device)
-            signature = (self.device, len(messages), messages[-1]['seq'] if messages else 0)
-            if signature != self.last:
-                self.last = signature
-                self.render_messages(messages)
+        self.send.setText('发送' if online else '加入待发送')
+        messages = self.store.recent_messages(self.device or '')
+        signature = (self.device, len(messages), messages[-1]['seq'] if messages else 0)
+        if signature != self.last:
+            switched = self.last is None
+            self.last = signature
+            self.render_messages(messages, switched)
 
     def select_device(self, index):
         if 0 <= index < len(self.device_rows):
             device, name = self.device_rows[index]
         else:
-            device, name = None, '手机'
+            device, name = None, '待连接手机'
         if device != self.device:
             self.last = None
+            if self.input.document().isEmpty():
+                self.drafts.pop(self.device, None)
+            else:
+                self.drafts[self.device] = (QTextDocumentFragment(self.input.document()), self.input.pasted_message)
+            self.input.clear()
+            draft = self.drafts.get(device)
+            if draft:
+                fragment, pasted_message = draft
+                self.input.textCursor().insertFragment(fragment)
+                self.input.pasted_message = pasted_message
         self.device = device
         self.title.setText(name)
         self.title.setToolTip(f'<span>{escape(name)}</span>' if device else '')
-        self.input.setEnabled(bool(self.device))
         self.rename.setEnabled(bool(self.device))
 
-    def render_messages(self, messages):
+    def jump_to_latest(self):
         bar = self.scroll.verticalScrollBar()
-        at_bottom = bar.maximum() - bar.value() < 80
+        bar.setValue(bar.maximum())
+
+    def render_messages(self, messages, switched):
+        bar = self.scroll.verticalScrollBar()
+        at_bottom = switched or bar.maximum() - bar.value() < 80
         old_value = bar.value()
+        self.latest.setEnabled(bool(messages))
         while self.messages_layout.count():
             item = self.messages_layout.takeAt(0)
             if item.widget():
@@ -558,26 +596,25 @@ class Window(QMainWindow):
                     line.addWidget(copy_button, 0, Qt.AlignTop)
                 line.addStretch()
             self.messages_layout.addWidget(row)
-        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if at_bottom else old_value))
+        if at_bottom:
+            QTimer.singleShot(0, self.jump_to_latest)
+        else:
+            QTimer.singleShot(0, lambda: bar.setValue(old_value))
 
     def send_text(self):
-        if self.device and self.input.toPlainText().strip():
+        if self.input.toPlainText().strip():
             try:
-                self.store.send_text(self.device, *self.input.message())
+                self.store.send_text(self.device or '', *self.input.message())
                 self.input.clear()
                 self.refresh()
             except Exception as error:
                 QMessageBox.warning(self, '发送失败', str(error))
 
     def choose_files(self, image):
-        if not self.device:
-            self.pair_dialog()
-            return
+        device = self.device or ''
         paths, _ = QFileDialog.getOpenFileNames(self, '选择图片' if image else '选择文件', '',
                                                 '图片 (*.jpg *.jpeg *.png *.webp *.gif *.heic);;所有文件 (*)' if image else '所有文件 (*)')
-        device = self.device
         if paths:
-            self.send.setEnabled(False)
             self.pool.submit(self.copy_files, device, paths)
 
     def copy_files(self, device, paths):

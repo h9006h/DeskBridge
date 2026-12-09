@@ -36,6 +36,7 @@ import java.util.concurrent.*;
 public class MainActivity extends Activity {
     private static final long MAX_FILE = 512L*1024*1024;
     private static final int MAX_TEXT = 64*1024;
+    private static final String USB_ENDPOINT = "http://127.0.0.1:18765";
     private final ExecutorService imports = Executors.newSingleThreadExecutor();
     private final ExecutorService controls = Executors.newSingleThreadExecutor();
     private long connectionVersion;
@@ -54,6 +55,7 @@ public class MainActivity extends Activity {
     }
     private final Map<String, JSONObject> candidates = new ConcurrentHashMap<>();
     private volatile boolean alive = true, visible;
+    private volatile boolean autoSwitch = true, pairing;
     private volatile String status = "", error = "", endpoint = "", peer = "电脑";
     private volatile String server = "", token = "", wifi = "";
     private String device, saveId, filePickServer;
@@ -66,10 +68,13 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         prefs = getSharedPreferences("connection", MODE_PRIVATE);
+        autoSwitch = prefs.getBoolean("auto_switch", true);
+        if (state != null) filePickServer = state.getString("file_pick_server");
         device = prefs.getString("device", UUID.randomUUID().toString());
         prefs.edit().putString("device", device).apply();
         server = prefs.getString("server", ""); token = prefs.getString("token", ""); wifi = prefs.getString("wifi", "");
         peer = prefs.getString("peer", "电脑"); history = new History(this);
+        if (!server.isEmpty() && !token.isEmpty()) history.bindFirstComputer(server);
         rememberComputer();
         web = new WebView(this);
         web.getSettings().setJavaScriptEnabled(true);
@@ -114,6 +119,10 @@ public class MainActivity extends Activity {
     }
     @Override protected void onResume() { super.onResume(); visible = true; if (multicast != null && !multicast.isHeld()) multicast.acquire(); }
     @Override protected void onPause() { super.onPause(); visible = false; if (multicast != null && multicast.isHeld()) multicast.release(); }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("file_pick_server", filePickServer);
+    }
     @Override protected void onDestroy() { alive = false; imports.shutdown(); controls.shutdown(); web.destroy(); super.onDestroy(); }
     @Override protected void onNewIntent(Intent intent) { super.onNewIntent(intent); setIntent(intent); handleIntent(intent); }
 
@@ -131,14 +140,15 @@ public class MainActivity extends Activity {
             for (int i=0; i<clips.getItemCount(); i++) if (clips.getItemAt(i).getUri() != null) uris.add(clips.getItemAt(i).getUri());
         }
         CharSequence text = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        String target = server;
         if (text != null && text.length() > 0) {
             String value = text.toString();
             String html = richText(text, intent.getStringExtra(Intent.EXTRA_HTML_TEXT));
             new AlertDialog.Builder(this).setTitle("发送文字").setMessage(value)
-                .setPositiveButton("发送", (d,w)->queueText(value, html)).setNegativeButton("取消", null).show();
+                .setPositiveButton("发送", (d,w)->queueText(value, html, target)).setNegativeButton("取消", null).show();
         }
         if (!uris.isEmpty()) new AlertDialog.Builder(this).setTitle("发送 " + uris.size() + " 个文件")
-                .setPositiveButton("发送", (d,w)->importUris(uris)).setNegativeButton("取消", null).show();
+                .setPositiveButton("发送", (d,w)->importUris(uris, target)).setNegativeButton("取消", null).show();
         intent.setAction(Intent.ACTION_MAIN);
     }
 
@@ -156,13 +166,14 @@ public class MainActivity extends Activity {
         @JavascriptInterface public boolean sendText(String text, String html, String expectedServer) {
             synchronized (MainActivity.this) {
                 if (!server.equals(expectedServer)) return false;
-                return queueText(text, html);
+                return queueText(text, html, expectedServer);
             }
         }
-        @JavascriptInterface public void pick(boolean image, String expectedServer) { runOnUiThread(()-> {
+        @JavascriptInterface public void pick(String mime, String expectedServer) { runOnUiThread(()-> {
             if (!server.equals(expectedServer)) return;
+            if (!"image/*".equals(mime) && !"video/*".equals(mime) && !"*/*".equals(mime)) return;
             filePickServer = expectedServer;
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(image ? "image/*" : "*/*")
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(mime)
                 .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startActivityForResult(intent, 10);
         }); }
@@ -195,15 +206,12 @@ public class MainActivity extends Activity {
         return "";
     }
 
-    private synchronized boolean queueText(String text, String html) {
+    private synchronized boolean queueText(String text, String html, String target) {
         if (text.trim().isEmpty()) return false;
         if (text.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("文字不能超过 64 KB"); return false; }
         if (html.getBytes(StandardCharsets.UTF_8).length > MAX_TEXT) { fail("富文本格式不能超过 64 KB"); return false; }
-        history.queue(server, "text", text, "", "", 0, "", "", html); error = "";
+        history.queue(target, "text", text, "", "", 0, "", "", html); error = "";
         return true;
-    }
-    private void importUris(List<Uri> uris) {
-        importUris(uris, server);
     }
     private void importUris(List<Uri> uris, String target) {
         // 立即复制分享授权中的流，之后无需依赖原相册临时 URI 的有效期。
@@ -246,14 +254,15 @@ public class MainActivity extends Activity {
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request,result,data);
-        if(result!=RESULT_OK || data==null) return;
         if(request==10) {
+            String target = filePickServer;
+            filePickServer = null;
+            if (result != RESULT_OK || data == null || target == null) return;
             List<Uri> list = new ArrayList<>();
             if(data.getClipData()!=null) for(int i=0;i<data.getClipData().getItemCount();i++) list.add(data.getClipData().getItemAt(i).getUri());
             else if(data.getData()!=null) list.add(data.getData());
-            if (filePickServer != null) importUris(list, filePickServer);
-            filePickServer = null;
-        } else if(request==11 && data.getData()!=null) {
+            importUris(list, target);
+        } else if(request==11 && result==RESULT_OK && data!=null && data.getData()!=null) {
             final String id=saveId; final Uri target=data.getData();
             imports.submit(()-> {
                 try {
@@ -307,28 +316,43 @@ public class MainActivity extends Activity {
             runOnUiThread(()->new AlertDialog.Builder(this).setTitle("选择电脑 · 可离线查看记录")
                 .setItems(labels, (dialog, which)->controls.submit(()->selectComputer(computers.get(which))))
                 .setPositiveButton("连接新电脑", (dialog, which)->connectionDialog())
+                .setNeutralButton(autoSwitch ? "暂停自动切换" : "开启自动切换", (dialog, which)->toggleAutoSwitch())
                 .setNegativeButton("取消", null).show());
         } catch (Exception ex) { fail("无法读取电脑列表"); }
     }
     private synchronized void selectComputer(String id) {
         try {
-            JSONObject row = new JSONObject(prefs.getString("computer_" + id, "{}"));
-            rememberComputer();
-            connectionVersion++;
-            server = id; peer = row.optString("name", "历史电脑");
-            token = row.optString("token"); wifi = row.optString("wifi");
-            endpoint = ""; status = "";
-            error = token.isEmpty() ? "已显示本地记录；发送和同步前请点击连接重新配对。" : "";
-            prefs.edit().putString("server", server).putString("peer", peer)
-                .putString("token", token).putString("wifi", wifi).apply();
+            selectComputer(id, savedComputer(id));
         } catch (Exception ex) { fail("无法切换电脑"); }
+    }
+    private JSONObject savedComputer(String id) throws org.json.JSONException {
+        return new JSONObject(prefs.getString("computer_" + id, "{}"));
+    }
+    private void selectComputer(String id, JSONObject row) {
+        connectionVersion++;
+        server = id; peer = row.optString("name", "历史电脑");
+        token = row.optString("token"); wifi = row.optString("wifi");
+        endpoint = ""; status = "";
+        error = token.isEmpty() ? "新消息可先存为待发送；重新配对后自动发送。" : "";
+        prefs.edit().putString("server", server).putString("peer", peer)
+            .putString("token", token).putString("wifi", wifi).apply();
+    }
+    private synchronized void toggleAutoSwitch() {
+        autoSwitch = !autoSwitch;
+        prefs.edit().putBoolean("auto_switch", autoSwitch).apply();
+        Toast.makeText(this, autoSwitch ? "已开启自动切换" : "已暂停自动切换", Toast.LENGTH_SHORT).show();
     }
     private String normalize(String host){return "http://"+host+(host.contains(":")?"":":18765");}
     private void pair(String host,String code) {
-        Session previous=session();
+        Session previous;
+        synchronized(this) {
+            pairing = true;
+            previous = session();
+        }
         try {
             discover();
-            LinkedHashSet<String> urls=new LinkedHashSet<>(); urls.add("http://127.0.0.1:18765");
+            LinkedHashSet<String> urls=new LinkedHashSet<>();
+            urls.add(USB_ENDPOINT);
             if(!host.isEmpty())urls.add(normalize(host));
             for(JSONObject row:candidates.values())urls.add(row.getString("url"));
             Exception last=new IOException("未发现电脑，请打开电脑端或输入电脑地址");
@@ -342,16 +366,16 @@ public class MainActivity extends Activity {
                     requireCurrent(previous);
                     connectionVersion++;
                     server=next;token=response.getString("token");peer=response.getString("name");
-                    if(!host.isEmpty())wifi=host;
-                    else if(!url.contains("127.0.0.1"))wifi=new URL(url).getAuthority();
+                    wifi=USB_ENDPOINT.equals(url) ? savedComputer(next).optString("wifi") : new URL(url).getAuthority();
                     prefs.edit().putString("server",server).putString("token",token).putString("peer",peer).putString("wifi",wifi).apply();
                     endpoint="";status="";rememberComputer();
-                    history.assign(server);error="";return;
+                    history.bindFirstComputer(server);error="";return;
                     }
                 } catch(StaleSession ex){return;} catch(Exception ex){last=ex;}
             }
             throw last;
         } catch(Exception ex){synchronized(this){if(previous.version==connectionVersion)fail("连接失败："+ex.getMessage());}}
+        finally { pairing = false; }
     }
     private void discover() {
         try(DatagramSocket sock=new DatagramSocket()) {
@@ -379,7 +403,6 @@ public class MainActivity extends Activity {
                 if(!visible){Thread.sleep(500);continue;}
                 if(System.currentTimeMillis()-lastDiscovery>10000){discover();lastDiscovery=System.currentTimeMillis();}
                 requireCurrent(target);
-                if(target.token.isEmpty()){Thread.sleep(500);continue;}
                 String active=selectEndpoint(target);
                 synchronized(this) {
                     requireCurrent(target);
@@ -387,8 +410,10 @@ public class MainActivity extends Activity {
                 }
                 if(active.isEmpty()){Thread.sleep(500);continue;}
                 // 网络 I/O 不占用界面锁，每轮固定电脑身份和凭据。
-                sync(active,target);
-                synchronized(this){requireCurrent(target);history.assign(target.server);}
+                Exception syncError = null;
+                try { sync(active,target); }
+                catch(StaleSession ex){throw ex;}
+                catch(Exception ex){syncError=ex;}
                 JSONArray pending=history.rows(target.server,true);
                 for(int i=0;i<pending.length();i++) {
                     requireCurrent(target);
@@ -400,6 +425,7 @@ public class MainActivity extends Activity {
                     } else response=upload(active,row,target);
                     synchronized(this){requireCurrent(target);history.accept(target.server,response,null);}
                 }
+                if(syncError!=null && pending.length()==0) throw syncError;
                 sync(active,target);
                 synchronized(this){requireCurrent(target);if(error.startsWith("传输未完成"))error="";}
                 Thread.sleep(500);
@@ -411,27 +437,83 @@ public class MainActivity extends Activity {
             }
         }
     }
-    private String selectEndpoint(Session target)throws Exception {
-        LinkedHashSet<String> urls=new LinkedHashSet<>();urls.add("http://127.0.0.1:18765");
-        if(!target.wifi.isEmpty())urls.add(normalize(target.wifi));
-        JSONObject row=candidates.get(target.server);if(row!=null)urls.add(row.optString("url"));
-        for(String url:urls){
-            requireCurrent(target);
-            try{
-                JSONObject info=json(url,"/info",null,"");
-                if(target.server.equals(info.getString("server"))){
-                    synchronized(this){
-                        requireCurrent(target);
-                        target.richText=info.optBoolean("richText");
-                        if(!url.contains("127.0.0.1"))wifi=new URL(url).getAuthority();
-                        JSONObject lan=candidates.get(target.server);if(lan!=null)wifi=new URL(lan.getString("url")).getAuthority();
-                        prefs.edit().putString("wifi",wifi).apply();rememberComputer();
-                    }
-                    return url;
-                }
-            }catch(StaleSession ex){throw ex;}catch(Exception ignored){}
+    private String selectEndpoint(Session target) throws Exception {
+        JSONObject usb = probe(USB_ENDPOINT, target);
+        if (usb != null) {
+            String id = usb.optString("server");
+            if (id.equals(target.server) && !target.token.isEmpty()) return useEndpoint(target, USB_ENDPOINT, usb);
+            if (!id.equals(target.server) && autoSwitch && !pairing && !id.isEmpty()) {
+                switchIfConnected(target, id, USB_ENDPOINT, savedComputer(id));
+            }
+        }
+        if (!target.token.isEmpty()) {
+            for (String url : wifiEndpoints(target.server, target.wifi)) {
+                JSONObject info = probe(url, target);
+                if (info != null && target.server.equals(info.optString("server"))) return useEndpoint(target, url, info);
+            }
+        }
+        if (!autoSwitch || pairing) return "";
+        // 已发现的电脑优先，其余保存过地址的电脑仍可在广播不可用时找到。
+        Set<String> ids = new LinkedHashSet<>(new TreeSet<>(candidates.keySet()));
+        for (String key : new TreeSet<>(prefs.getAll().keySet()))
+            if (key.startsWith("computer_")) ids.add(key.substring(9));
+        ids.remove(target.server);
+        for (String id : ids) {
+            if (!autoSwitch || pairing) break;
+            JSONObject saved = savedComputer(id);
+            if (saved.optString("token").isEmpty()) continue;
+            for (String url : wifiEndpoints(id, saved.optString("wifi"))) {
+                JSONObject info = probe(url, target);
+                if (info != null && id.equals(info.optString("server"))) switchIfConnected(target, id, url, saved);
+            }
         }
         return "";
+    }
+    private Set<String> wifiEndpoints(String id, String host) {
+        Set<String> urls = new LinkedHashSet<>();
+        if (!host.isEmpty()) urls.add(normalize(host));
+        JSONObject candidate = candidates.get(id);
+        if (candidate != null) urls.add(candidate.optString("url"));
+        urls.remove(USB_ENDPOINT);
+        return urls;
+    }
+    private JSONObject probe(String url, Session target) throws StaleSession {
+        requireCurrent(target);
+        try { return json(url, "/info", null, ""); }
+        catch (Exception ignored) { return null; }
+    }
+    private void switchIfConnected(Session target, String id, String url, JSONObject saved) throws Exception {
+        String credential = saved.optString("token");
+        if (credential.isEmpty() || !autoSwitch || pairing) return;
+        requireCurrent(target);
+        try {
+            // 请求空页验证配对凭据，不推进任何聊天的同步游标。
+            json(url, "/messages?after=" + Long.MAX_VALUE, null, credential);
+        } catch (Exception ignored) { return; }
+        synchronized(this) {
+            requireCurrent(target);
+            if (!autoSwitch || pairing) return;
+            if (!USB_ENDPOINT.equals(url)) saved.put("wifi", new URL(url).getAuthority());
+            selectComputer(id, saved);
+            rememberComputer();
+        }
+        throw new StaleSession();
+    }
+    private synchronized String useEndpoint(Session target, String url, JSONObject info) throws Exception {
+        requireCurrent(target);
+        target.richText = info.optBoolean("richText");
+        String host = wifi;
+        if (!USB_ENDPOINT.equals(url)) host = new URL(url).getAuthority();
+        else {
+            JSONObject lan = candidates.get(target.server);
+            if (lan != null) host = new URL(lan.getString("url")).getAuthority();
+        }
+        if (!host.equals(wifi)) {
+            wifi = host;
+            prefs.edit().putString("wifi", wifi).apply();
+            rememberComputer();
+        }
+        return url;
     }
     private void sync(String active,Session target)throws Exception {
         requireCurrent(target);
